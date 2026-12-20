@@ -67,23 +67,44 @@
   }
 
   /* ---------------- 悬浮提示条 ---------------- */
-  let barEl = null;
-  function showBar(html) {
-    ensureLayer();
-    if (!barEl || !barEl.isConnected) {
-      barEl = document.createElement('div');
-      barEl.className = 'jy-bar';
-      layer.appendChild(barEl);
+  /* 按 key 维护多个提示条:offer / restore / progress / done / toast 各自独立,
+   * 不会互相覆盖,旧条上绑定的按钮事件也不会随 DOM 丢弃。 */
+  const bars = new Map();
+  /* 多条同时存在时按插入顺序纵向错开,避免同位置重叠 */
+  function restackBars() {
+    let i = 0;
+    for (const el of bars.values()) {
+      if (!el.isConnected) continue;
+      el.style.top = (14 + i * 46) + 'px';
+      i += 1;
     }
-    barEl.innerHTML = html;
-    barEl.style.display = 'flex';
-    return barEl;
   }
-  function hideBar() { if (barEl) { barEl.remove(); barEl = null; } }
+  function showBar(html, key = 'default') {
+    ensureLayer();
+    let el = bars.get(key);
+    if (!el || !el.isConnected) {
+      el = document.createElement('div');
+      el.className = 'jy-bar';
+      layer.appendChild(el);
+      bars.set(key, el);
+    }
+    el.innerHTML = html;
+    el.style.display = 'flex';
+    restackBars();
+    return el;
+  }
+  function hideBar(key = 'default') {
+    const el = bars.get(key);
+    if (el) { el.remove(); bars.delete(key); }
+    restackBars();
+  }
+  function hideAllBars() {
+    for (const key of Array.from(bars.keys())) hideBar(key);
+  }
   function toastMsg(text) {
-    const b = showBar('<span class="jy-bar-text"></span>');
+    const b = showBar('<span class="jy-bar-text"></span>', 'toast');
     b.querySelector('.jy-bar-text').textContent = text;
-    setTimeout(() => { if (!stale() && barEl === b && !pageState.running) hideBar(); }, 4000);
+    setTimeout(() => { if (!stale() && bars.get('toast') === b) hideBar('toast'); }, 4000);
   }
 
   /* ---------------- 划词气泡 ---------------- */
@@ -195,7 +216,7 @@
     'IFRAME', 'SVG', 'CANVAS', 'VIDEO', 'AUDIO', 'OBJECT', 'EMBED', 'TEMPLATE',
     'INPUT', 'SELECT', 'OPTION', 'DATALIST', 'MATH'
   ]);
-  const pageState = { running: false, cancel: false, records: [], done: new Set(), cache: new Map() };
+  const pageState = { running: false, cancel: false, records: [], done: new Set(), cache: new Map(), skipped: 0 };
 
   /* 文本是否已是目标语言(避免中文页→中文之类的无谓请求) */
   function looksLikeTargetLang(text, target) {
@@ -238,8 +259,16 @@
         if (pageState.done.has(node)) return NodeFilter.FILTER_REJECT;
         if (looksLikeTargetLang(v.trim(), settings.target)) return NodeFilter.FILTER_REJECT;
         try {
-          if (p.checkVisibility && !p.checkVisibility({ checkVisibilityCSS: true, checkOpacity: true })) {
-            return NodeFilter.FILTER_REJECT;
+          if (p.checkVisibility) {
+            let visible;
+            try {
+              // 当前标准参数名(contentVisibilityAuto / opacityProperty / visibilityProperty);
+              // display:none 由 checkVisibility 默认行为过滤。
+              visible = p.checkVisibility({ contentVisibilityAuto: true, opacityProperty: true, visibilityProperty: true });
+            } catch (e) {
+              visible = p.checkVisibility(); // 旧版 Chrome 不认新参数名时回退到无参调用
+            }
+            if (!visible) return NodeFilter.FILTER_REJECT;
           }
         } catch (e) { }
         return NodeFilter.FILTER_ACCEPT;
@@ -254,8 +283,9 @@
     const chunks = [];
     let cur = [], size = 0;
     for (const n of nodes) {
-      const len = n.nodeValue.length;
-      if (cur.length && (size + len > 3000 || cur.length >= 40)) {
+      const len = n.nodeValue.trim().length; // 与后台一样按实际发送的(去首尾空白)文本计长
+      // 与后台 DeepL 批量上限对齐:每块 ≤25 条且 ≤1500 字符(UTF-16)
+      if (cur.length && (size + len > 1500 || cur.length >= 25)) {
         chunks.push(cur); cur = []; size = 0;
       }
       cur.push(n); size += len;
@@ -275,6 +305,8 @@
   }
 
   function applyTranslation(node, translated) {
+    // 译文与原文相同(去首尾空白比较):不插入重复内容、不记 records、不加入 done
+    if (String(translated).trim() === String(node.nodeValue).trim()) return false;
     const srcKey = node.nodeValue.trim();
     if (srcKey) pageState.cache.set(srcKey, translated); // 供"显示原文/译文"切换使用
     if (settings.pageMode === 'replace') {
@@ -288,10 +320,12 @@
       pageState.records.push({ node, original: null, inserted: span });
     }
     pageState.done.add(node);
+    return true;
   }
 
   async function translatePage() {
     if (pageState.running) return;
+    hideBar('offer'); // 已经开始翻译(手动或自动),外语页提示条应消失
     const target = settings.target;
     const nodes = collectTextNodes();
     console.log('[简译] 整页翻译:收集到', nodes.length, '段待译文本');
@@ -301,10 +335,11 @@
     }
     pageState.running = true;
     pageState.cancel = false;
+    pageState.skipped = 0;
     const startLen = pageState.records.length;
     const chunks = chunkNodes(nodes);
     let done = 0, failed = 0;
-    const bar = showBar('<span class="jy-bar-text">准备翻译…</span><button class="jy-btn jy-cancel">取消</button>');
+    const bar = showBar('<span class="jy-bar-text">准备翻译…</span><button class="jy-btn jy-cancel">取消</button>', 'progress');
     bar.querySelector('.jy-cancel').addEventListener('click', () => { pageState.cancel = true; });
 
     for (const chunk of chunks) {
@@ -314,10 +349,10 @@
       if (pageState.cancel || stale()) break;
       if (!res || !res.ok) {
         pageState.running = false;
-        const b2 = showBar('<span class="jy-bar-text"></span><button class="jy-btn jy-close-bar">关闭</button>');
+        const b2 = showBar('<span class="jy-bar-text"></span><button class="jy-btn jy-close-bar">关闭</button>', 'progress');
         b2.querySelector('.jy-bar-text').textContent =
           '翻译失败:' + ((res && res.error) || '无法连接翻译服务(请稍后重试)');
-        b2.querySelector('.jy-close-bar').addEventListener('click', hideBar);
+        b2.querySelector('.jy-close-bar').addEventListener('click', () => hideBar('progress'));
         return;
       }
       const engName = res.engine ? (ENG_NAMES[res.engine] || res.engine) : '自动';
@@ -325,11 +360,11 @@
         done += 1;
         const r = res.results && res.results[i];
         if (!r || !r.text) { failed += 1; return; }
-        if (sameLanguage(r.detected, target)) return;
+        if (sameLanguage(r.detected, target)) { pageState.skipped += 1; return; }
         const key = node.nodeValue.trim();
         let t = pageState.cache.get(key);
-        if (t == null) { t = r.text; pageState.cache.set(key, t); }
-        applyTranslation(node, t);
+        if (t == null) t = r.text; // 真正应用时由 applyTranslation 写入 cache;译文==原文不写
+        if (!applyTranslation(node, t)) pageState.skipped += 1; // 译文==原文:跳过计数
       });
       bar.querySelector('.jy-bar-text').textContent =
         '翻译中 ' + done + '/' + nodes.length + ' · 引擎:' + engName + ' · ' +
@@ -339,7 +374,8 @@
 
     pageState.running = false;
     if (stale()) return;
-    if (pageState.cancel) { savePageCache(); toastMsg('已取消(已翻译部分保留)'); return; }
+    if (pageState.cancel) { hideBar('progress'); toastMsg('已取消(已翻译部分保留)'); return; } // 取消不写缓存,避免半截译文被恢复
+    hideBar('progress');
     if (pageState.records.length === startLen) {
       toastMsg(failed > 0
         ? '翻译失败:' + failed + ' 条文本未成功(引擎限流,请稍后重试)'
@@ -347,10 +383,13 @@
       return;
     }
     savePageCache(); // 缓存本次翻译结果,下次打开同一页面可秒恢复
-    const b3 = showBar('<span class="jy-bar-text">整页翻译完成' + (failed > 0 ? '(失败 ' + failed + ' 条)' : '') + '</span>' +
-      '<button class="jy-btn jy-toggle">显示原文</button><button class="jy-btn jy-close-bar">关闭</button>');
-    b3.querySelector('.jy-toggle').addEventListener('click', (e) => { if (!stale()) toggleOriginal(e.target); });
-    b3.querySelector('.jy-close-bar').addEventListener('click', hideBar);
+    const toggleHtml = pageState.records.length ? '<button class="jy-btn jy-toggle">显示原文</button>' : '';
+    const b3 = showBar('<span class="jy-bar-text">整页翻译完成' + (failed > 0 ? '(失败 ' + failed + ' 条)' : '') +
+      (pageState.skipped > 0 ? ',跳过 ' + pageState.skipped + ' 条' : '') + '</span>' + toggleHtml +
+      '<button class="jy-btn jy-close-bar">关闭</button>', 'done');
+    const toggleBtn = b3.querySelector('.jy-toggle');
+    if (toggleBtn) toggleBtn.addEventListener('click', (e) => { if (!stale()) toggleOriginal(e.target); });
+    b3.querySelector('.jy-close-bar').addEventListener('click', () => hideBar('done'));
   }
 
   function restorePage() {
@@ -365,14 +404,21 @@
     pageState.records = [];
     pageState.done = new Set();
     pageState.cache.clear();
+    pageState.skipped = 0;
     pageState.originalShown = false;
     clearPageCache(); // 手动恢复原文后,不再自动恢复该页
-    hideBar();
+    hideAllBars();
   }
 
   /* ---------------- 本地缓存:同一页面秒恢复上次翻译 ---------------- */
   function pageKey() {
-    try { return location.origin + location.pathname + location.search; }
+    try {
+      let key = location.origin + location.pathname + location.search;
+      // hash 路由(如 #/page/2、#/list?tab=1)要区分不同视图;纯页内锚点(#section)忽略,避免缓存 miss
+      const hash = location.hash;
+      if (hash.length > 1 && (hash.includes('/') || hash.includes('?'))) key += hash;
+      return key;
+    }
     catch (e) { return String(location.href || ''); }
   }
 
@@ -424,10 +470,11 @@
       if (applied > 0) {
         total += applied;
         console.log('[简译] 自动恢复:本次应用', applied, '段,累计', total, '段(缓存共', pairsN, '段)');
+        hideBar('offer'); // 已有译文恢复,外语页询问条不再需要
         const b = showBar('<span class="jy-bar-text">已恢复上次翻译(' + total + ' 段)</span>' +
-          '<button class="jy-btn jy-toggle">显示原文</button><button class="jy-btn jy-close-bar">关闭</button>');
+          '<button class="jy-btn jy-toggle">显示原文</button><button class="jy-btn jy-close-bar">关闭</button>', 'restore');
         b.querySelector('.jy-toggle').addEventListener('click', (e) => { if (!stale()) toggleOriginal(e.target); });
-        b.querySelector('.jy-close-bar').addEventListener('click', hideBar);
+        b.querySelector('.jy-close-bar').addEventListener('click', () => hideBar('restore'));
       }
     }
     if (!total) console.log('[简译] 自动恢复:缓存', pairsN, '段与页面内容无匹配(页面可能动态变化)');
@@ -439,7 +486,7 @@
     for (const node of nodes) {
       const src = node.nodeValue.trim();
       const t = pairs[src];
-      if (t && t !== src) { applyTranslation(node, t); applied++; }
+      if (t && t !== src && applyTranslation(node, t)) applied++;
     }
     return applied;
   }
@@ -480,11 +527,11 @@
       '<button class="jy-btn jy-yes">翻译此页</button>' +
       '<button class="jy-btn jy-always">此站总是翻译</button>' +
       '<button class="jy-btn jy-never">此站不再询问</button>' +
-      '<button class="jy-btn jy-dismiss">×</button>');
-    b.querySelector('.jy-yes').addEventListener('click', () => { hideBar(); if (!stale()) translatePage(); });
-    b.querySelector('.jy-always').addEventListener('click', () => { rememberSite('autoSites'); hideBar(); if (!stale()) translatePage(); });
-    b.querySelector('.jy-never').addEventListener('click', () => { rememberSite('neverSites'); hideBar(); });
-    b.querySelector('.jy-dismiss').addEventListener('click', hideBar);
+      '<button class="jy-btn jy-dismiss">×</button>', 'offer');
+    b.querySelector('.jy-yes').addEventListener('click', () => { hideBar('offer'); if (!stale()) translatePage(); });
+    b.querySelector('.jy-always').addEventListener('click', () => { rememberSite('autoSites'); hideBar('offer'); if (!stale()) translatePage(); });
+    b.querySelector('.jy-never').addEventListener('click', () => { rememberSite('neverSites'); hideBar('offer'); });
+    b.querySelector('.jy-dismiss').addEventListener('click', () => hideBar('offer'));
   }
 
   function maybeOfferOrAutoTranslate() {
