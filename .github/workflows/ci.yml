@@ -1,0 +1,32 @@
+name: 自测
+
+# 每次推送 / PR 都跑后台调度自测(全程 mock fetch,不访问网络)
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  selftest:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: 语法检查
+        run: |
+          node --check background.js
+          node --check content.js
+          node --check popup.js
+
+      - name: 运行调度自测
+        run: node tools/selftest.mjs
