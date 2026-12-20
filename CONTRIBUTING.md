@@ -19,6 +19,7 @@
   - 后台 Service Worker:扩展详情页 → 检查视图 Service Worker;
   - 内容脚本:目标网页 F12 → Console,关注 `[简译]` 前缀日志。
 - 图标重新生成:`pip install pillow && python tools/gen_icons.py`(需含中文字体环境)。
+- **调度自测(改后台必跑)**:`node tools/selftest.mjs` —— 零依赖、全程 mock fetch、不访问网络,覆盖译文守卫、引擎降级、限流冷却、批量不连坐、请求超时、缓存读写 7 组用例。改动 `background.js` 后必须让它保持全绿;CI 也会在每次推送时运行。
 
 ## 提交规范
 

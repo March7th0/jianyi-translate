@@ -3,7 +3,7 @@
 [简体中文](README.md) | **English**
 
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Version](https://img.shields.io/badge/version-1.3.0-blue)
+![Version](https://img.shields.io/badge/version-1.4.0-blue)
 ![Platform](https://img.shields.io/badge/Chrome%20%2F%20Edge-Manifest%20V3-orange)
 
 A VPN-free web page translator for Chrome / Edge: selection translation, full-page translation, an automatic offer bar on foreign pages, and instant restore when you revisit a translated page.
@@ -18,20 +18,32 @@ Powered by Youdao / DeepL / MyMemory with automatic engine failover — **works 
 | Full-page translation | Press `Alt+P` or click “翻译本页” in the popup. Defaults to **translation-only** (switchable to bilingual in the popup); toggle **Show original / Show translation** anytime after it finishes |
 | Instant restore | Translated pages are cached locally — revisit one and the translation is restored instantly, no re-translation needed |
 | Auto offer bar | Opening a foreign-language page shows a Google-style offer bar, with per-site “always translate” / “never ask” memory |
-| Fast batched requests | Multiple segments are merged into one newline-aligned request (25 segments per request), making full-page translation ~10× faster |
+| Fast batched requests | DeepL **string-array** batching (index-aligned, ≤25 segments and ≤1500 chars per request) with Youdao newline batching as fallback — full-page translation is ~10× faster |
 | Quick translation | Type in the popup and translate instantly |
 
 ## Translation engines (automatic failover, all VPN-free)
 
-The background tries the following free engines in order and **switches automatically** when one is rate-limited or unavailable:
+Three free engines, reachable from mainland China, no API key. **Batching and single-item translation use different orders**, and the chain switches automatically whenever an engine is rate-limited or fails:
 
-| Order | Engine | Notes |
+| Scenario | Order | Notes |
 | --- | --- | --- |
-| 1 | Youdao | Fast, supports newline batched requests; bursts may be rate-limited |
-| 2 | DeepL | High quality, long texts, more languages; strict rate limits |
-| 3 | MyMemory | Fallback engine that guarantees a result |
+| Full-page batching | ① DeepL oneshot → ② Youdao newline batch | DeepL takes a **string array** (responses are strictly index-aligned, ≤25 segments and ≤1500 chars per request); leftovers go to Youdao |
+| Single item / selection | ① Youdao → ② DeepL oneshot → ③ MyMemory | Cascading, first success wins |
 
-> Rate-limited engines enter a cooldown and the chain moves on automatically; failed items are retried once.
+| Engine | Endpoint | Notes |
+| --- | --- | --- |
+| Youdao | `aidemo.youdao.com/trans` | Fast; ~700 chars per item, bursts may be rate-limited |
+| DeepL | `oneshot-free.www.deepl.com/v1/translate` | Best quality, array batching; strict rate limits; `th` target not supported |
+| MyMemory | `api.mymemory.translated.net` | Fallback that guarantees a result |
+
+### Reliability safeguards
+
+- **Translation guard**: any engine output containing an "old version / please update to the latest version" notice, or **echoing the source text verbatim** (when the source is not already the target language), is treated as an engine failure and the chain falls through — such text **never reaches the page**.
+- **8-second timeout** on every request, so a hanging engine can never freeze a full-page translation.
+- **Rate-limit cooldown**: HTTP 429 / Youdao `errorCode 411|102` puts that engine in cooldown and the chain skips it; cooldowns are best-effort persisted in `chrome.storage.session` so they survive a service-worker restart.
+- **No batch collateral damage**: a failing batch block only affects that block; later blocks still use batching.
+- **Automatic retry**: items that fail in the first pass are retried once with the learned language hint.
+- **Self-test**: `node tools/selftest.mjs` covers guard, failover, cooldown, batching, timeout and cache in 7 cases with mocked fetch; CI runs it on every push.
 
 ## Installation (3 steps, no store required)
 
@@ -54,6 +66,7 @@ The background tries the following free engines in order and **switches automati
 
 Clone the repo and load it as above (Manifest V3 — no dependencies, no build step).
 To regenerate icons: `pip install pillow && python tools/gen_icons.py`.
+Run the dispatcher self-test: `node tools/selftest.mjs` (zero dependencies, fully mocked fetch, no network).
 
 ## Project layout
 
@@ -65,8 +78,12 @@ jianyi-translate/
 ├─ content.css        In-page UI styles
 ├─ popup.html/.js     Toolbar popup: quick translation, settings, page actions
 ├─ icons/             Icons
-├─ tools/gen_icons.py Icon generator script
-├─ .github/           CI: icon generation, tag-driven releases
+├─ tools/
+│   ├─ selftest.mjs          Dispatcher self-test (zero deps, mocked fetch)
+│   ├─ gen_icons.py          Icon generator script
+│   ├─ DEEPL_PROBE_REPORT.md DeepL endpoint probe report (why the endpoint changed)
+│   └─ probe_*.py|mjs        Re-runnable probe scripts
+├─ .github/workflows/ CI: self-test, tag-driven releases, icon generation
 ├─ CONTRIBUTING.md    Contributing guide
 ├─ README.en.md       English readme
 └─ README.md
@@ -77,6 +94,7 @@ jianyi-translate/
 - **Which pages can't be translated?** Browser-internal pages (`chrome://`, settings, new tab), Chrome Web Store and other protected pages cannot be injected; content rendered inside Shadow DOM is not covered yet.
 - **Why the “read and change all your data on websites” permission?** Required by the Manifest V3 scripting API to inject the translation script. The extension only reads page text when you trigger a translation and collects nothing else.
 - **Translation fails?** Free endpoints have quotas and burst limits; the extension already paces requests, switches engines and retries. Use the popup's “测试服务” to check the chain anytime.
+- **Why did DeepL change endpoint?** The old `www2.deepl.com/jsonrpc` was retired and now returns an "You're using an older version of DeepL…" notice *as the translation*. v1.4.0 switched to `oneshot-free.www.deepl.com/v1/translate` (verified inside a real MV3 service worker) and added the translation guard as a safety net. See [tools/DEEPL_PROBE_REPORT.md](tools/DEEPL_PROBE_REPORT.md).
 - **Do Chinese pages get translated?** They are detected and skipped when the text is already the target language; Simplified/Traditional Chinese are still converted between each other.
 - **Privacy**: only text you explicitly translate is sent to the corresponding engine (Youdao/DeepL/MyMemory). Translation caches live only in your browser's local storage and are never uploaded.
 
@@ -87,7 +105,7 @@ Issues and pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) 
 ## Disclaimer
 
 - This project is for learning and personal use only; do not use it commercially.
-- It relies on free public endpoints (Youdao aidemo, DeepL web, MyMemory) — please respect their terms of service and avoid abuse.
+- It relies on free public endpoints (Youdao aidemo, DeepL oneshot, MyMemory) — please respect their terms of service and avoid abuse.
 - Use at your own risk.
 
 ## License
@@ -96,6 +114,7 @@ Issues and pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) 
 
 ## Changelog
 
+v1.4.0 · Fixed the retired DeepL endpoint (notice text polluting pages): switched to the oneshot array-batching endpoint; added translation guard (notice/echo treated as failure), 8s request timeouts, no batch collateral damage, Youdao 429 cooldown, persisted cooldowns; content-script fixes for overlapping bars, cache writes on cancel, broken invisible-element filtering and SPA route cache collisions; added dispatcher self-test + CI
 v1.3.0 · Google-style rework: translation-only default, auto offer bar + per-site memory, show original/translation toggle, Youdao newline batching (~10× faster full page), cache moved to the service worker
 v1.2.1 · Auto restore retries with delays (0.5–7 s) for dynamically rendered pages; full-chain logging; bfcache re-apply
 v1.2.0 · Local translation cache for instant restore on revisit (toggleable); unlimitedStorage permission

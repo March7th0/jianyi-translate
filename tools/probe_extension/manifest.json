@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "dsh oneshot probe",
+  "version": "0.0.1",
+  "description": "Temp probe extension: test DeepL oneshot fetch from MV3 service worker context.",
+  "host_permissions": [
+    "https://oneshot-free.www.deepl.com/*",
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "sw.js"
+  }
+}
