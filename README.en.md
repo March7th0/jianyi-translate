@@ -3,7 +3,7 @@
 [简体中文](README.md) | **English**
 
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Version](https://img.shields.io/badge/version-1.4.0-blue)
+![Version](https://img.shields.io/badge/version-1.5.0-blue)
 ![Platform](https://img.shields.io/badge/Chrome%20%2F%20Edge-Manifest%20V3-orange)
 
 A VPN-free web page translator for Chrome / Edge: selection translation, full-page translation, an automatic offer bar on foreign pages, and instant restore when you revisit a translated page.
@@ -18,7 +18,8 @@ Powered by Youdao / DeepL / MyMemory with automatic engine failover — **works 
 | Full-page translation | Press `Alt+P` or click “翻译本页” in the popup. Defaults to **translation-only** (switchable to bilingual in the popup); toggle **Show original / Show translation** anytime after it finishes |
 | Instant restore | Translated pages are cached locally — revisit one and the translation is restored instantly, no re-translation needed |
 | Auto offer bar | Opening a foreign-language page shows a Google-style offer bar, with per-site “always translate” / “never ask” memory |
-| Fast batched requests | DeepL **string-array** batching (index-aligned, ≤25 segments and ≤1500 chars per request) with Youdao newline batching as fallback — full-page translation is ~10× faster |
+| Fast batched requests | **Page-level de-duplication** (identical text is translated once and applied everywhere) + DeepL string-array batching (≤100 segments and ≤1500 chars per request) + 3-way concurrency — a 1545-segment listing page drops from 60+ requests to single digits |
+| Engine choice | Pick Auto / Youdao (fast) / DeepL (best quality) / MyMemory (fallback) in the popup; it only reorders engines, so a failing preferred engine still falls back automatically |
 | Quick translation | Type in the popup and translate instantly |
 
 ## Translation engines (automatic failover, all VPN-free)
@@ -43,7 +44,7 @@ Three free engines, reachable from mainland China, no API key. **Batching and si
 - **Rate-limit cooldown**: HTTP 429 / Youdao `errorCode 411|102` puts that engine in cooldown and the chain skips it; cooldowns are best-effort persisted in `chrome.storage.session` so they survive a service-worker restart.
 - **No batch collateral damage**: a failing batch block only affects that block; later blocks still use batching.
 - **Automatic retry**: items that fail in the first pass are retried once with the learned language hint.
-- **Self-test**: `node tools/selftest.mjs` covers guard, failover, cooldown, batching, timeout and cache in 7 cases with mocked fetch; CI runs it on every push.
+- **Self-test**: `node tools/selftest.mjs` covers guard, failover, cooldown, batching, timeout, cache and engine preference in 8 cases with mocked fetch; CI runs it on every push.
 
 ## Installation (3 steps, no store required)
 
@@ -83,6 +84,7 @@ jianyi-translate/
 │   ├─ gen_icons.py          Icon generator script
 │   ├─ DEEPL_PROBE_REPORT.md DeepL endpoint probe report (why the endpoint changed)
 │   └─ probe_*.py|mjs        Re-runnable probe scripts
+├─ docs/release-notes/ Hand-written release notes (named per tag, consumed by the release workflow)
 ├─ .github/workflows/ CI: self-test, tag-driven releases, icon generation
 ├─ CONTRIBUTING.md    Contributing guide
 ├─ README.en.md       English readme
@@ -114,6 +116,7 @@ Issues and pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) 
 
 ## Changelog
 
+v1.5.0 · Speed and comfort: page-level de-duplication (identical text translated once) + batch size 25→100 + 3-way concurrency + trimmed artificial waits; automatic re-injection after an extension reload (fixes selection translation); draggable selection bubble that remembers its position; engine picker in the popup; self-test extended to 8 cases
 v1.4.0 · Fixed the retired DeepL endpoint (notice text polluting pages): switched to the oneshot array-batching endpoint; added translation guard (notice/echo treated as failure), 8s request timeouts, no batch collateral damage, Youdao 429 cooldown, persisted cooldowns; content-script fixes for overlapping bars, cache writes on cancel, broken invisible-element filtering and SPA route cache collisions; added dispatcher self-test + CI
 v1.3.0 · Google-style rework: translation-only default, auto offer bar + per-site memory, show original/translation toggle, Youdao newline batching (~10× faster full page), cache moved to the service worker
 v1.2.1 · Auto restore retries with delays (0.5–7 s) for dynamically rendered pages; full-chain logging; bfcache re-apply

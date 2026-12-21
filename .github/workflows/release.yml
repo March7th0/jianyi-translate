@@ -24,9 +24,19 @@ jobs:
           mkdir -p dist
           zip -qr "dist/jianyi-translate-${TAG}.zip" "jianyi-translate-${TAG}"
 
+      - name: 准备发布说明
+        run: |
+          mkdir -p docs/release-notes
+          NOTES="docs/release-notes/${GITHUB_REF_NAME}.md"
+          if [ ! -f "$NOTES" ]; then
+            echo "本次发布未提供手写说明，以下为自动生成的提交列表。" > "$NOTES"
+          fi
+
       - name: 创建 Release 并上传附件
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*.zip
+          # 手写说明(版本化在 docs/release-notes/) + GitHub 自动生成的提交列表
+          body_path: docs/release-notes/${{ github.ref_name }}.md
           generate_release_notes: true
           make_latest: true
