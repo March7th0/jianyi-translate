@@ -1306,6 +1306,106 @@ async function testEnginePref() {
   };
 }
 
+/* ------------------------------------------------------------------ */
+/* 9. 取消中止：cancelTranslate 让在途 translateTexts 提前返回部分结果，   */
+/*    并且不影响随后使用新 reqId 的请求（旧 reqId 在取消后也已清理）         */
+/* ------------------------------------------------------------------ */
+async function testCancelTranslate() {
+  const t = checks();
+  const texts = [
+    'Cancel probe: DeepL batch handles this sentence.',
+    'Cancel probe: DeepL batch handles this sentence too.',
+    'Cancel probe: fallback batch hangs forever one.',
+    'Cancel probe: fallback batch hangs forever two.',
+  ];
+  const OLD_REQ = 'selftest-cancel-' + Date.now();
+  const NEW_REQ = 'selftest-cancel-new-' + Date.now();
+  const CANCEL_LIMIT_MS = 5000;
+  let youdaoBatchStarted = false;
+  let cancelElapsedMs = null;
+  let cancelResult = null;
+  let newResult = null;
+  let reuseOldResult = null;
+  let cancelledTook = '未执行';
+
+  await withHarness(async (h) => {
+    const deeplTexts = new Set([texts[0], texts[1]]);
+    /* DeepL 批量:前两条正常译出;后两条回显原文(被守卫判失败,留给有道批量)。
+     * 延迟 600ms 让取消有机会落在"还在等"的窗口里。 */
+    h.setHandler('deepl', (req) => {
+      const spec = jsonSpec('deepl', req, req.texts.map((x) => (deeplTexts.has(x) ? translateNormal(x) : x)));
+      return Object.assign({}, spec, { delayMs: 600 });
+    });
+    /* 有道批量、逐条(有道/DeepL/MyMemory)全部永久 pending:模拟后台卡死。 */
+    h.setHandler('youdao', () => ({ pending: true }));
+    h.setHandler('mymemory', () => ({ pending: true }));
+
+    const pendingReq = h.send({ type: 'translateTexts', texts, to: TARGET, reqId: OLD_REQ }, CANCEL_LIMIT_MS);
+
+    /* 等到有道批量真正发出(说明 DeepL 批量已经成功返回、余量进入卡住的兜底阶段) */
+    const waitStart = performance.now();
+    while (!h.calls.some((c) => c.engine === 'youdao' && c.kind === 'batch')) {
+      if (performance.now() - waitStart > 10000) break;
+      await realSleep(5);
+    }
+    youdaoBatchStarted = h.calls.some((c) => c.engine === 'youdao' && c.kind === 'batch');
+
+    const cancelSentAt = performance.now();
+    const cancelAck = await h.send({ type: 'cancelTranslate', reqId: OLD_REQ }, 5000);
+    cancelResult = await pendingReq;
+    cancelElapsedMs = performance.now() - cancelSentAt;
+    cancelledTook = `取消后 ${(cancelElapsedMs / 1000).toFixed(2)}s 返回`;
+
+    t.ok(cancelAck && cancelAck.ok === true, `cancelTranslate 应返回 {ok:true}，实际 ${fmt(cancelAck)}`);
+    t.ok(youdaoBatchStarted, '前置条件未满足：没有观察到进入 pending 的有道批量请求（DeepL 批量后的余量应走有道批量）');
+    if (isTimeout(cancelResult)) {
+      t.fail(`cancelTranslate 后 translateTexts 在 ${(CANCEL_LIMIT_MS / 1000).toFixed(1)}s 内仍未返回（后台没有中止在途任务）`);
+    } else if (!(cancelResult && cancelResult.ok === true)) {
+      t.fail(`取消后的 translateTexts 应返回 ok:true 与部分结果，实际 ${fmt(cancelResult, 240)}`);
+    } else {
+      t.ok(Array.isArray(cancelResult.results) && cancelResult.results.length === texts.length,
+        `取消后 results 长度应仍等于输入长度 ${texts.length}，实际 ${fmt(cancelResult.results, 200)}`);
+      if (Array.isArray(cancelResult.results) && cancelResult.results.length === texts.length) {
+        t.ok(cancelResult.results[0] && cancelResult.results[0].text === translateNormal(texts[0])
+          && cancelResult.results[1] && cancelResult.results[1].text === translateNormal(texts[1]),
+          `取消前 DeepL 批量已译出的前 2 条应保留在部分结果里，实际 ${fmt(cancelResult.results.slice(0, 2), 240)}`);
+        t.ok(cancelResult.results[2] === null && cancelResult.results[3] === null,
+          `取消时还卡在有道批量的后 2 条应为 null（不能编造译文），实际 ${fmt(cancelResult.results.slice(2), 240)}`);
+        t.ok(cancelResult.failed === 2,
+          `取消后 failed 应等于 null 的个数 2，实际 ${fmt(cancelResult.failed)}`);
+      }
+      t.ok(typeof cancelElapsedMs === 'number' && cancelElapsedMs <= CANCEL_LIMIT_MS,
+        `cancelTranslate 后应在 ${CANCEL_LIMIT_MS}ms 内返回，实际 ${cancelElapsedMs == null ? '未知' : Math.round(cancelElapsedMs) + 'ms'}`);
+    }
+
+    /* --- 场景 B:取消之后再用新 reqId 发请求,必须完全正常(没被误中止/没被冷却污染) --- */
+    for (const e of ORDER) h.setHandler(e, normalHandler(e));
+    newResult = await h.send({ type: 'translateTexts', texts, to: TARGET, reqId: NEW_REQ }, 45000);
+    if (!(newResult && newResult.ok === true) || !Array.isArray(newResult.results) || newResult.results.length !== texts.length) {
+      t.fail(`取消后用新 reqId 的 translateTexts 应正常返回 ok:true 且 results 长度 ${texts.length}，实际 ${fmt(newResult, 240)}`);
+    } else {
+      texts.forEach((src, i) => {
+        const r = newResult.results[i];
+        if (!(r && r.text === translateNormal(src))) {
+          t.fail(`取消后用新 reqId 的 results[${i}] 应正常译出 ${fmt(translateNormal(src), 80)}，实际 ${fmt(r, 180)}`);
+        }
+      });
+    }
+
+    /* --- 清理校验:取消过的旧 reqId 已从 cancelledReqs 删除,再次使用同一 reqId 也应正常 --- */
+    reuseOldResult = await h.send({ type: 'translateTexts', texts, to: TARGET, reqId: OLD_REQ }, 45000);
+    if (!(reuseOldResult && reuseOldResult.ok === true) || !Array.isArray(reuseOldResult.results)
+      || reuseOldResult.results.some((r, i) => !(r && r.text === translateNormal(texts[i])))) {
+      t.fail(`取消结束后旧 reqId 应已清理，再次用同一 reqId 应正常翻译，实际 ${fmt(reuseOldResult, 260)}`);
+    }
+  });
+
+  return {
+    problems: t.problems,
+    summary: `有道批量 pending 时取消：${cancelledTook}（上限 ${CANCEL_LIMIT_MS / 1000}s）；新 reqId 正常=${fmt(newResult && newResult.ok)}，旧 reqId 复用正常=${fmt(reuseOldResult && reuseOldResult.ok)}`,
+  };
+}
+
 /* ================================================================== */
 /* 运行器                                                              */
 /* ================================================================== */
@@ -1319,6 +1419,7 @@ const TESTS = [
   { name: '请求超时不挂死', run: testRequestTimeout },
   { name: '页面缓存读写与 LRU', run: testCacheCrudAndLru },
   { name: '引擎偏好（enginePref）', run: testEnginePref },
+  { name: '取消中止', run: testCancelTranslate },
 ];
 
 async function main() {

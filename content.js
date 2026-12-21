@@ -305,6 +305,7 @@
     'INPUT', 'SELECT', 'OPTION', 'DATALIST', 'MATH'
   ]);
   const pageState = { running: false, cancel: false, records: [], done: new Set(), cache: new Map(), skipped: 0 };
+  let reqSeq = 0; // 整页翻译请求的自增序号,用于给后台的 translateTexts 生成 reqId(取消时按 id 中止)
 
   /* 文本是否已是目标语言(避免中文页→中文之类的无谓请求) */
   function looksLikeTargetLang(text, target) {
@@ -411,9 +412,30 @@
     return true;
   }
 
+  /* ---------------- 取消信号(模块级,所有取消入口共用) ----------------
+   * 进度条「取消」按钮、Alt+P 开关、右键「恢复页面原文」都走 requestCancel():
+   * 立刻 resolve 在途的 Promise.race 让前端马上返回,并通知后台中止在途请求,
+   * 不必等后台把当前这一块(限流/逐条重试时可能几十秒)算完。 */
+  let cancelScope = null;
+  function beginCancelScope() {
+    let resolve;
+    const promise = new Promise((r) => { resolve = r; });
+    cancelScope = { resolve: resolve, promise: promise, inFlight: new Set() };
+    return cancelScope;
+  }
+  function requestCancel() {
+    pageState.cancel = true;
+    const scope = cancelScope;
+    if (!scope) return;
+    try { scope.resolve(); } catch (e) { } // 放行所有在途等待,前端立刻返回取消分支
+    for (const reqId of Array.from(scope.inFlight)) sendBg({ type: 'cancelTranslate', reqId });
+    scope.inFlight.clear();
+  }
+
   async function translatePage() {
     if (pageState.running) return;
     hideBar('offer'); // 已经开始翻译(手动或自动),外语页提示条应消失
+    const scope = beginCancelScope(); // 本次翻译的取消信号与在途 reqId 集合
     const target = settings.target;
     const nodes = collectTextNodes();
     /* 页面级去重:1545 段里常有大量相同文本(卡片标签/表头等)。
@@ -438,7 +460,13 @@
     const startLen = pageState.records.length;
     let done = 0, failed = 0;
     const bar = showBar('<span class="jy-bar-text">准备翻译…</span><button class="jy-btn jy-cancel">取消</button>', 'progress');
-    bar.querySelector('.jy-cancel').addEventListener('click', () => { pageState.cancel = true; });
+    bar.querySelector('.jy-cancel').addEventListener('click', () => {
+      requestCancel();
+      const btn = bar.querySelector('.jy-cancel');
+      if (btn) { btn.disabled = true; btn.textContent = '取消中…'; }
+      const txt = bar.querySelector('.jy-bar-text');
+      if (txt) txt.textContent = '正在取消…';
+    });
     const updateProgress = (engName) => {
       bar.querySelector('.jy-bar-text').textContent =
         '翻译中 ' + done + '/' + nodes.length + ' · 引擎:' + engName + ' · ' +
@@ -479,7 +507,12 @@
         if (fatal || pageState.cancel || stale()) return;
         const chunk = chunks[nextIndex++];
         const texts = chunk.map((n) => n.nodeValue.trim());
-        const res = await sendBg({ type: 'translateTexts', texts, to: target });
+        const reqId = 'jy' + Date.now() + '-' + (++reqSeq);
+        scope.inFlight.add(reqId);
+        /* 请求返回(无论多晚)后把它从在途集合里移除;取消后不再发新请求,只等后台收尾 */
+        const reqPromise = sendBg({ type: 'translateTexts', texts, to: target, reqId })
+          .then((r) => { scope.inFlight.delete(reqId); return r; });
+        const res = await Promise.race([reqPromise, scope.promise]);
         if (pageState.cancel || stale() || fatal) return;
         if (!res || !res.ok) {
           fatal = true;
@@ -531,7 +564,7 @@
   }
 
   function restorePage() {
-    pageState.cancel = true;
+    requestCancel(); // 翻译进行中恢复原文也要立刻取消,不能等后台跑完当前块
     for (let i = pageState.records.length - 1; i >= 0; i--) {
       const rec = pageState.records[i];
       try {
@@ -705,7 +738,7 @@
   }
 
   function togglePageTranslate() {
-    if (pageState.running) { pageState.cancel = true; return; }
+    if (pageState.running) { requestCancel(); return; }
     if (pageState.records.length) restorePage();
     else translatePage();
   }
