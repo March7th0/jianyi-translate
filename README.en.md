@@ -116,15 +116,29 @@ Issues and pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) 
 
 ## Changelog
 
-v1.5.0 · Speed and comfort: page-level de-duplication (identical text translated once) + batch size 25→100 + 3-way concurrency + trimmed artificial waits; automatic re-injection after an extension reload (fixes selection translation); draggable selection bubble that remembers its position; engine picker in the popup; self-test extended to 8 cases
-v1.4.0 · Fixed the retired DeepL endpoint (notice text polluting pages): switched to the oneshot array-batching endpoint; added translation guard (notice/echo treated as failure), 8s request timeouts, no batch collateral damage, Youdao 429 cooldown, persisted cooldowns; content-script fixes for overlapping bars, cache writes on cancel, broken invisible-element filtering and SPA route cache collisions; added dispatcher self-test + CI
-v1.3.0 · Google-style rework: translation-only default, auto offer bar + per-site memory, show original/translation toggle, Youdao newline batching (~10× faster full page), cache moved to the service worker
-v1.2.1 · Auto restore retries with delays (0.5–7 s) for dynamically rendered pages; full-chain logging; bfcache re-apply
-v1.2.0 · Local translation cache for instant restore on revisit (toggleable); unlimitedStorage permission
-v1.1.5 · Page-level language hints, automatic retry of failed items, client-side language guessing
-v1.1.4 · Added <all_urls> host permission (fixes re-injection on tabs opened before a reload)
-v1.1.3 · Surface the exact injection failure reason
-v1.1.2 · Popup page actions now routed through the service worker (auto re-injection); SW console diagnostics
-v1.1.1 · Fixed stale content scripts not taking over after extension reload; badge feedback on injection failure
-v1.1.0 · Multi-engine failover (Youdao → DeepL → MyMemory), fixes Microsoft auth 404
-v1.0.0 · First release
+**v1.5.0 · Speed and comfort**
+
+- Page-level de-duplication (identical text is translated once) + batch size 25→100 + 3-way concurrency + trimmed artificial waits
+- Automatic re-injection after an extension reload, fixing selection translation
+- Draggable selection bubble that remembers its position
+- Engine picker in the popup; self-test extended to 8 cases
+
+**v1.4.0 · Fixed the retired DeepL endpoint**
+
+- The old endpoint now returns a "please update DeepL" notice *as the translation* → switched to the oneshot array-batching endpoint
+- Added translation guard (notice/echo treated as failure), 8s request timeouts, no batch collateral damage, Youdao 429 cooldown, persisted cooldowns
+- Content-script fixes: overlapping bars, cache writes on cancel, broken invisible-element filtering, SPA route cache collisions
+- First dispatcher self-test + CI
+
+**Earlier releases**
+
+- **v1.3.0** · Google-style rework: translation-only default, auto offer bar + per-site memory, show original/translation toggle, Youdao newline batching, cache moved to the service worker
+- **v1.2.1** · Auto restore retries with delays (0.5–7 s) for dynamically rendered pages; full-chain logging; bfcache re-apply
+- **v1.2.0** · Local translation cache for instant restore on revisit
+- **v1.1.5** · Page-level language hints, automatic retry of failed items, client-side language guessing
+- **v1.1.4** · Added `<all_urls>` host permission (fixes re-injection on tabs opened before a reload)
+- **v1.1.3** · Surface the exact injection failure reason
+- **v1.1.2** · Popup page actions routed through the service worker; SW console diagnostics
+- **v1.1.1** · Fixed stale content scripts not taking over after an extension reload
+- **v1.1.0** · Multi-engine failover (Youdao → DeepL → MyMemory)
+- **v1.0.0** · First release
