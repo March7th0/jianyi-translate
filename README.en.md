@@ -116,6 +116,13 @@ Issues and pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) 
 
 ## Changelog
 
+**v1.5.2 · Instant feedback**
+
+- The progress bar now appears before the text scan, so clicking "translate page" responds immediately
+- Scanning and cache application yield to the main thread every 300 nodes, so the page stays responsive and cancel works at any time
+- Visibility checks are cached per parent element instead of per text node
+- Added per-phase timing logs for the preparation stage
+
 **v1.5.1 · Instant cancel**
 
 - Cancelling no longer waits for the in-flight batch: the UI returns immediately and the service worker aborts the running requests
