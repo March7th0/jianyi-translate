@@ -116,6 +116,12 @@ Issues and pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) 
 
 ## Changelog
 
+**v1.5.1 · Instant cancel**
+
+- Cancelling no longer waits for the in-flight batch: the UI returns immediately and the service worker aborts the running requests
+- `Alt+P` and the "restore original" context-menu entry use the same fast path
+- Self-test extended to 9 cases (new "cancel abort" case)
+
 **v1.5.0 · Speed and comfort**
 
 - Page-level de-duplication (identical text is translated once) + batch size 25→100 + 3-way concurrency + trimmed artificial waits
