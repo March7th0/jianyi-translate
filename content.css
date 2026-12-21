@@ -56,6 +56,10 @@
   color: #6b7280 !important;
   font-size: 12px !important;
 }
+/* 划词气泡标题栏可按住拖动 */
+#jy-layer-root .jy-bubble-head {
+  cursor: move !important;
+}
 #jy-layer-root .jy-bubble-actions {
   display: flex !important;
   gap: 6px !important;

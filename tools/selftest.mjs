@@ -218,9 +218,12 @@ function createEvent() {
 }
 
 /* 内存版 chrome.storage 区域：同时支持 callback 与 Promise 两种调用形式 */
-function createStorageArea() {
+function createStorageArea(initial) {
   let data = Object.create(null);
   const clone = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
+  if (initial && typeof initial === 'object') {
+    for (const k of Object.keys(initial)) data[k] = clone(initial[k]);
+  }
   const has = (k) => Object.prototype.hasOwnProperty.call(data, k);
 
   function resolveKeys(keys) {
@@ -288,7 +291,7 @@ function createStorageArea() {
 /* 沙箱 / 假 Service Worker 环境                                        */
 /* ------------------------------------------------------------------ */
 
-function createHarness() {
+function createHarness(options) {
   const calls = []; // 所有 mock fetch 调用记录（按时间顺序）
   const counts = { youdao: 0, deepl: 0, mymemory: 0 };
   const handlers = {
@@ -465,6 +468,7 @@ function createHarness() {
   const runtimeOnMessage = createEvent();
   const localArea = createStorageArea();
   const sessionArea = createStorageArea();
+  const syncArea = createStorageArea(options && options.syncData); // 可预置 enginePref 等偏好,模拟 SW 启动时读到的值
   const chrome = {
     runtime: {
       id: 'selftest-extension-id',
@@ -485,7 +489,7 @@ function createHarness() {
     storage: {
       local: localArea,
       session: sessionArea,
-      sync: createStorageArea(),
+      sync: syncArea,
       onChanged: createEvent(),
     },
     tabs: {
@@ -545,6 +549,7 @@ function createHarness() {
     },
     i18n: { getMessage: (k) => k, getUILanguage: () => 'zh-CN' },
   };
+  if (options && options.noTabsApi) delete chrome.tabs; // 模拟缺 chrome.tabs 的受限/旧环境,验证 reinjectAllTabs 静默跳过
 
   /* ---- 组装 vm 上下文并加载 background.js 原件 ---- */
   const sandbox = {
@@ -626,6 +631,21 @@ function createHarness() {
     handlers[engine] = fn;
   }
 
+  /* 写入 chrome.storage.sync 并按 Chrome 的行为派发 storage.onChanged(area='sync') */
+  async function setSync(items) {
+    const keys = Object.keys(items || {});
+    const before = keys.length ? await syncArea.get(keys) : {};
+    await syncArea.set(items || {});
+    const changes = {};
+    for (const k of keys) changes[k] = { oldValue: before[k], newValue: items[k] };
+    if (!keys.length) return;
+    for (const fn of chrome.storage.onChanged.listeners) {
+      try { fn(changes, 'sync'); } catch (e) {
+        logs.push({ level: 'error', text: `[selftest] storage.onChanged listener threw: ${(e && e.stack) || e}` });
+      }
+    }
+  }
+
   function dispose() {
     if (disposed) return;
     disposed = true;
@@ -641,17 +661,18 @@ function createHarness() {
   return {
     send,
     setHandler,
+    setSync,
     calls,
     count: (engine) => counts[engine],
     logs,
     dispose,
     listeners,
-    storage: { local: localArea, session: sessionArea },
+    storage: { local: localArea, session: sessionArea, sync: syncArea },
   };
 }
 
-async function withHarness(fn) {
-  const h = createHarness();
+async function withHarness(fn, options) {
+  const h = createHarness(options);
   try {
     return await fn(h);
   } finally {
@@ -917,10 +938,11 @@ async function testRateLimitCooldown() {
 }
 
 /* ------------------------------------------------------------------ */
-/* 5. 批量块失败不连坐：60 条，第 2 次批量请求（块）失败
+/* 5. 批量块失败不连坐：300 条，第 2 次批量请求（块）失败
  *    新架构下批量顺序 = DeepL oneshot 批量优先 → DeepL 没拿下的余量走有道批量兜底 → 逐条。
- *    60 条短文本 = DeepL 25 / 25 / 10 三块；第 2 块（DeepL）失败 → 第 3 块（DeepL）仍走批量成功，
- *    失败块随后由有道批量兜底（本 mock 让它因 doomed 文本失败）→ 最终只剩失败块逐条。 */
+ *    300 条短文本 = DeepL 100 / 100 / 100 三块；第 2 块（DeepL）失败 → 第 3 块（DeepL）仍走批量成功，
+ *    失败块（100 条）随后由有道批量兜底（按 25 行/块切成 4 个兜底批量；本 mock 让这些兜底批量整体失败）
+ *    → 最终只剩失败块逐条。 */
 /* ------------------------------------------------------------------ */
 async function testBatchChunkIsolation() {
   const t = checks();
@@ -932,22 +954,28 @@ async function testBatchChunkIsolation() {
   let resultsLen = -1;
 
   await withHarness(async (h) => {
-    /* 每条都很短，确保批量按 25 条分块时 60 条 = 25 / 25 / 10 三块（不被字符上限打乱） */
-    const texts = Array.from({ length: 60 }, (_, i) => `Text ${String(i).padStart(2, '0')}`);
+    /* 每条都很短，确保批量按 100 条分块时 300 条 = 100 / 100 / 100 三块（不被字符上限打乱） */
+    const texts = Array.from({ length: 300 }, (_, i) => `Text ${String(i).padStart(2, '0')}`);
 
-    let batchSeen = 0;
+    let deeplBatchSeen = 0; // 只数 DeepL 批量块：300 条 = 3 块，失败的是第 2 块
+    let failedChunkTexts = null; // 第 2 块（失败块）的全部文本
     let doomedText = null; // 第 2 块的首条：让它在所有引擎/所有重试上都失败，用来校验 failed 计数
     const makeHandler = (engine) => (req) => {
-      let isFailingBatch = false;
       if (req.kind === 'batch') {
-        const batchOrdinal = batchSeen;
-        batchSeen += 1;
-        if (batchOrdinal === 1) {
-          isFailingBatch = true;
-          if (doomedText == null) doomedText = req.texts[0];
+        if (engine === 'deepl') {
+          const batchOrdinal = deeplBatchSeen;
+          deeplBatchSeen += 1;
+          if (batchOrdinal === 1) {
+            failedChunkTexts = new Set(req.texts);
+            if (doomedText == null) doomedText = req.texts[0];
+            return httpErrorSpec(500, 'simulated batch chunk #2 failure');
+          }
+        } else if (failedChunkTexts && req.texts.some((x) => failedChunkTexts.has(x))) {
+          /* 失败块的 100 条会被有道按 25 行切成 4 个兜底批量；让它们整体失败，
+           * 这样失败块的全部条目都会逐条重试（与原 25 条单块时的语义一致）。 */
+          return httpErrorSpec(500, 'simulated fallback batch failure for the failed chunk');
         }
       }
-      if (isFailingBatch) return httpErrorSpec(500, 'simulated batch chunk #2 failure');
       if (doomedText != null && req.texts.includes(doomedText)) return httpErrorSpec(500, 'simulated permanent failure for one text');
       return jsonSpec(engine, req, req.texts.map(translateNormal));
     };
@@ -955,7 +983,7 @@ async function testBatchChunkIsolation() {
 
     r = await h.send({ type: 'translateTexts', texts, to: TARGET }, 180000);
     if (isTimeout(r)) {
-      t.fail('translateTexts 60 条用例在 180s 内未返回');
+      t.fail('translateTexts 300 条用例在 180s 内未返回');
       batchSummary = '超时';
       return;
     }
@@ -965,7 +993,7 @@ async function testBatchChunkIsolation() {
     batchSummary = `批量请求 ${batches.length} 次，状态 [${batches.map((b) => b.status).join(', ')}]`;
 
     if (!batches.length) {
-      t.fail('没有观察到任何批量请求：60 条文本应优先走批量接口');
+      t.fail('没有观察到任何批量请求：300 条文本应优先走批量接口');
     } else {
       if (batches.length < 3) {
         t.fail(`批量请求只发出 ${batches.length} 次（状态 [${batches.map((b) => b.status).join(', ')}]）：第 2 块失败后，第 3 块不再走批量（期望 ≥3 次且后续批量成功）`);
@@ -1005,8 +1033,8 @@ async function testBatchChunkIsolation() {
         `第 1 个批量请求应由 DeepL oneshot 批量承担（批量优先），实际 engine=${fmt(batches[0].engine)}`);
       const deeplBatches = batches.filter((b) => b.engine === 'deepl');
       const deeplSizes = deeplBatches.map((b) => `${b.texts.length}条/${b.texts.reduce((n, x) => n + x.length, 0)}字`);
-      t.ok(deeplBatches.length >= 1 && deeplBatches.every((b) => b.texts.length <= 50 && b.texts.reduce((n, x) => n + x.length, 0) <= 1500),
-        `DeepL 批量请求必须每批 ≤50 条且总长 ≤1500：实际 ${deeplSizes.join('，')}`);
+      t.ok(deeplBatches.length >= 1 && deeplBatches.every((b) => b.texts.length <= 100 && b.texts.reduce((n, x) => n + x.length, 0) <= 1500),
+        `DeepL 批量请求必须每批 ≤100 条且总长 ≤1500：实际 ${deeplSizes.join('，')}`);
       t.ok(deeplBatches.every((b) => b.targetLang === 'zh-Hans'),
         `DeepL oneshot 的 target_lang 应为 zh-Hans（zh-Hans→zh-Hans），实际 ${fmt(deeplBatches.map((b) => b.targetLang))}`);
       const youdaoBatches = batches.filter((b) => b.engine === 'youdao');
@@ -1015,7 +1043,7 @@ async function testBatchChunkIsolation() {
     }
 
     if (!r || r.ok !== true) {
-      t.fail(`translateTexts 60 条用例应返回 ok:true（多数条目成功），实际 ${fmt(r, 220)}`);
+      t.fail(`translateTexts 300 条用例应返回 ok:true（多数条目成功），实际 ${fmt(r, 220)}`);
       return;
     }
     if (!Array.isArray(r.results)) {
@@ -1046,7 +1074,7 @@ async function testBatchChunkIsolation() {
 
   return {
     problems: t.problems,
-    summary: `${batchSummary}；results 长度 ${resultsLen}、译文正确 ${correct}/60、failed=${fmt(failedObserved)}（期望 1）、块外逐条请求 ${outsideCount} 次（期望 0）`,
+    summary: `${batchSummary}；results 长度 ${resultsLen}、译文正确 ${correct}/300、failed=${fmt(failedObserved)}（期望 1）、块外逐条请求 ${outsideCount} 次（期望 0）`,
   };
 }
 
@@ -1195,6 +1223,89 @@ async function testCacheCrudAndLru() {
   };
 }
 
+/* ------------------------------------------------------------------ */
+/* 8. 引擎偏好 enginePref：指定引擎排第一，失败/不支持目标语言时仍可降级 */
+/* ------------------------------------------------------------------ */
+async function testEnginePref() {
+  const t = checks();
+  const trace = [];
+  const TEXTS = ['Alpha engine preference probe.', 'Beta engine preference probe.', 'Gamma engine preference probe.'];
+  const allNormal = (r) => r && r.ok === true && Array.isArray(r.results) && r.results.length === TEXTS.length
+    && r.results.every((x, i) => x && x.text === translateNormal(TEXTS[i]));
+
+  /* 8a. 启动时从 chrome.storage.sync 读入偏好：预置 youdao → 批量第一发必须是有道 */
+  await withHarness(async (h) => {
+    await realSleep(10); // 等 background 启动时的 chrome.storage.sync.get 回调执行
+    const r = await h.send({ type: 'translateTexts', texts: TEXTS, to: TARGET }, 30000);
+    const first = h.calls[0] || null;
+    trace.push(`启动预置 youdao → 首请求 ${first && first.engine}/${first && first.kind}`);
+    t.ok(first && first.engine === 'youdao' && first.kind === 'batch',
+      `启动读取 enginePref='youdao' 后，批量第一发应为有道批量，实际 ${fmt(first && { engine: first.engine, kind: first.kind })}`);
+    t.ok(allNormal(r), `enginePref='youdao' 时有道批量应直接完成全部 ${TEXTS.length} 条且顺序正确，实际 ${fmt(r, 240)}`);
+    t.ok(h.count('deepl') === 0, `enginePref='youdao' 且有道批量成功时不应调用 DeepL，实际 ${h.count('deepl')} 次`);
+  }, { syncData: { enginePref: 'youdao' } });
+
+  /* 8b. 运行时通过 storage.onChanged 切到 youdao：有道批量排第一，失败后 DeepL 批量兜底 */
+  await withHarness(async (h) => {
+    await h.setSync({ enginePref: 'youdao' });
+    h.setHandler('youdao', () => httpErrorSpec(500, 'simulated youdao batch 500'));
+    h.setHandler('deepl', normalHandler('deepl'));
+    const r = await h.send({ type: 'translateTexts', texts: TEXTS, to: TARGET }, 30000);
+    const first = h.calls[0] || null;
+    const second = h.calls[1] || null;
+    trace.push(`youdao 失败 → ${second && second.engine}/${second && second.kind}`);
+    t.ok(first && first.engine === 'youdao' && first.kind === 'batch',
+      `enginePref='youdao' 时第 1 个批量请求应为有道，实际 ${fmt(first && { engine: first.engine, kind: first.kind })}`);
+    t.ok(second && second.engine === 'deepl' && second.kind === 'batch',
+      `有道批量失败后应由 DeepL 批量兜底(排在有道之后)，实际 ${fmt(second && { engine: second.engine, kind: second.kind })}`);
+    t.ok(allNormal(r), `youdao 偏好下有道失败后 DeepL 兜底的 results 应完整且顺序正确，实际 ${fmt(r, 240)}`);
+  });
+
+  /* 8c. 运行时切到 mymemory：跳过两个批量阶段，直接逐条且 MyMemory 排第一 */
+  await withHarness(async (h) => {
+    await h.setSync({ enginePref: 'mymemory' });
+    const r = await h.send({ type: 'translateTexts', texts: TEXTS, to: TARGET }, 30000);
+    const batches = h.calls.filter((c) => c.kind === 'batch');
+    const engines = [...new Set(h.calls.map((c) => c.engine))];
+    trace.push(`mymemory 偏好 → 批量 ${batches.length} 次,逐条引擎 [${engines.join(',')}]`);
+    t.ok(batches.length === 0, `enginePref='mymemory' 应跳过两个批量阶段，实际批量请求 ${batches.length} 次`);
+    t.ok(h.calls.length > 0 && h.calls.every((c) => c.engine === 'mymemory'),
+      `enginePref='mymemory' 时逐条应全部先走 MyMemory，实际引擎 ${fmt(engines)}`);
+    t.ok(r && r.ok === true && Array.isArray(r.results) && r.results.length === TEXTS.length
+      && r.results.every((x, i) => x && x.text === translateNormal(TEXTS[i])) && r.engine === 'mymemory',
+      `enginePref='mymemory' 时 results/engine 应正确，实际 ${fmt(r, 240)}`);
+  });
+
+  /* 8d. 指定引擎不支持目标语言(DeepL + 泰语)：不报错中断，自然落到后续引擎 */
+  await withHarness(async (h) => {
+    await h.setSync({ enginePref: 'deepl' });
+    const src = 'Engine preference fallback probe.';
+    const r = await h.send({ type: 'translateOne', text: src, to: 'th' }, 30000);
+    trace.push(`deepl+th → ${r && r.result && r.result.engine}`);
+    t.ok(r && r.ok === true && r.result && r.result.engine === 'youdao' && r.result.text === translateNormal(src),
+      `enginePref='deepl' + 目标 th 时 DeepL 不支持该语言，应自然降级到有道成功，实际 ${fmt(r, 240)}`);
+    t.ok(h.count('deepl') === 0, `DeepL 不支持 th 时不应发出 DeepL 请求，实际 ${h.count('deepl')} 次`);
+  });
+
+  /* 附：4.1 reinjectAll 消息契约 —— 自测 stub 下安全执行 / 缺 tabs API 时安全跳过，不抛错 */
+  await withHarness(async (h) => {
+    const rr = await h.send({ type: 'reinjectAll' }, 5000);
+    t.ok(rr && rr.ok === true, `reinjectAll 应返回 {ok:true}，实际 ${fmt(rr)}`);
+    await realSleep(10); // 等后台异步 reinjectAllTabs() 在 stub 下走完(ping 返回 ok → 不执行注入)
+  });
+  await withHarness(async (h) => {
+    const rr = await h.send({ type: 'reinjectAll' }, 5000);
+    t.ok(rr && rr.ok === true, `缺 chrome.tabs API 时 reinjectAll 仍应返回 {ok:true}，实际 ${fmt(rr)}`);
+    await realSleep(10);
+  }, { noTabsApi: true });
+  trace.push('reinjectAll → ok(stub 有/无 chrome.tabs 均不抛错)');
+
+  return {
+    problems: t.problems,
+    summary: `enginePref 顺序：${trace.join('；')}`,
+  };
+}
+
 /* ================================================================== */
 /* 运行器                                                              */
 /* ================================================================== */
@@ -1207,6 +1318,7 @@ const TESTS = [
   { name: '批量块失败不连坐', run: testBatchChunkIsolation },
   { name: '请求超时不挂死', run: testRequestTimeout },
   { name: '页面缓存读写与 LRU', run: testCacheCrudAndLru },
+  { name: '引擎偏好（enginePref）', run: testEnginePref },
 ];
 
 async function main() {
@@ -1235,10 +1347,10 @@ async function main() {
 
     if (problems.length === 0) {
       pass += 1;
-      console.log(`\n[${i + 1}/7] ${name} ... PASS ${took} — ${summary}`);
+      console.log(`\n[${i + 1}/${TESTS.length}] ${name} ... PASS ${took} — ${summary}`);
     } else {
       fail += 1;
-      console.log(`\n[${i + 1}/7] ${name} ... FAIL ${took} — ${summary}`);
+      console.log(`\n[${i + 1}/${TESTS.length}] ${name} ... FAIL ${took} — ${summary}`);
       for (const p of problems.slice(0, 12)) console.log(`    • ${p}`);
       if (problems.length > 12) console.log(`    • …另有 ${problems.length - 12} 项未列出`);
     }

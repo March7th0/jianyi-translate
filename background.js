@@ -1,10 +1,12 @@
 /* 简译 · 后台服务 Worker (v1.4)
  * 免翻墙多引擎链路(均国内直连、无需 API Key),失败自动切换:
- *   整页批量:1a) DeepL oneshot 批量  oneshot-free.www.deepl.com/v1/translate
- *                 每批 ≤25 条且总长 ≤1500(UTF-16),响应按索引一一对齐,质量与对齐最稳
- *            1b) DeepL 拿不下的余量 → 有道换行批量 aidemo.youdao.com
- *                 (每块 ≤25 行且 ≤600 字,行数严格校验)
- *   单条级联:有道 → DeepL oneshot → MyMemory(api.mymemory.translated.net)
+ *   整页批量:默认(auto/deepl) DeepL oneshot 批量优先 → 有道换行批量兜底;
+ *            指定 youdao 时两者对调;指定 mymemory 时跳过批量,直接逐条。
+ *            DeepL oneshot 批量:每批 ≤100 条且总长 ≤1500(UTF-16),响应按索引一一对齐
+ *            有道换行批量 aidemo.youdao.com:每块 ≤25 行且 ≤600 字,行数严格校验
+ *   单条级联:按 enginePref 偏好排序(默认 有道 → DeepL oneshot → MyMemory)
+ *   enginePref 存 chrome.storage.sync(auto | youdao | deepl | mymemory),只调顺序不删引擎
+ *   (指定引擎失败/不支持目标语言时,仍会降级到后续引擎)。
  * 每个 fetch 都有 8 秒超时;译文统一过守卫(旧版告示文本 / 原文回显一律判失败并降级);
  * 引擎被限流(HTTP 429、有道 errorCode 411/102)后进入冷却,
  * 冷却表尽力持久化到 chrome.storage.session(SW 重启后异步读回,读写失败均静默忽略)。
@@ -18,14 +20,43 @@ const ENGINE_NAMES = { youdao: '有道翻译', deepl: 'DeepL', mymemory: 'MyMemo
 const ENGINE_ORDER = ['youdao', 'deepl', 'mymemory'];
 const YOU_MAX_LEN = 700;
 
+/* 引擎偏好:来自 chrome.storage.sync.enginePref,只调顺序不删引擎(指定引擎失败仍可降级)。
+ * 读取 / 监听失败都静默忽略,保持 auto,绝不阻塞翻译。 */
+const ENGINE_PREF_KEY = 'enginePref';
+const ENGINE_PREFS = ['auto', 'youdao', 'deepl', 'mymemory'];
+let enginePref = 'auto';
+function normalizeEnginePref(v) {
+  return ENGINE_PREFS.indexOf(v) >= 0 ? v : 'auto';
+}
+/* 本次实际使用的引擎顺序:auto 保持默认;指定某引擎则它排第一,其余按默认顺序跟在后面 */
+function effectiveEngineOrder() {
+  const pref = normalizeEnginePref(enginePref);
+  if (pref === 'auto') return ENGINE_ORDER.slice();
+  return [pref].concat(ENGINE_ORDER.filter((e) => e !== pref));
+}
+try {
+  chrome.storage.sync.get({ enginePref: 'auto' }, (d) => {
+    try {
+      if (chrome.runtime.lastError) return;
+      if (d && d.enginePref != null) enginePref = normalizeEnginePref(d.enginePref);
+    } catch (e) { /* 忽略坏数据 */ }
+  });
+  chrome.storage.onChanged.addListener((changes, area) => {
+    try {
+      if ((area && area !== 'sync') || !changes || !changes[ENGINE_PREF_KEY]) return;
+      enginePref = normalizeEnginePref(changes[ENGINE_PREF_KEY].newValue);
+    } catch (e) { /* 忽略 */ }
+  });
+} catch (e) { /* 偏好读取失败不阻塞翻译,保持 auto */ }
+
 /* 每个引擎的 fetch 超时:到点 abort,视为该引擎失败并降级到下一个 */
 const FETCH_TIMEOUT_MS = 8000;
 
 /* DeepL oneshot 实测规格:一次最多 256 条、text 总长 ≤1500 UTF-16 code units;
- * 200 条时自动检测会退化、个别条目原样回显 → 每批控制在 ≤50 条且总长 ≤1500。
- * 这里取 25 条/批(更保守:单个失败块最多影响 25 条;同样满足 "≤50 条" 的上限),
- * 与有道换行批量的 25 行上限保持一致。 */
-const DEEPL_MAX_TEXTS = 25;
+ * 200 条时自动检测会退化、个别条目原样回显 → 每批控制在 ≤100 条且总长 ≤1500。
+ * 这里取 100 条/批(oneshot 实测上限 256 条,100 条以内质量稳定;已有译文守卫兜底回显),
+ * 大幅减少 1500+ 段页面的请求次数;单个失败块仍由后续批量/逐条阶段兜底。 */
+const DEEPL_MAX_TEXTS = 100;
 const DEEPL_MAX_CHARS = 1500;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -258,7 +289,7 @@ async function deeplTranslate(text, to) {
   return { detected: deeplDetected(item), text: t };
 }
 
-/* DeepL 批量:内部按「≤25 条且总长 ≤1500(UTF-16 code units)」切块,逐块请求。
+/* DeepL 批量:内部按「≤100 条且总长 ≤1500(UTF-16 code units)」切块,逐块请求。
  * 某块失败(HTTP 错误/超时/条数不匹配/限流)只把该块置 null 并继续下一块(限流冷却则不再发后续块)。
  * 返回与 texts 等长的数组,每项为 {engine,detected,text} 或 null。 */
 async function deeplTranslateBatch(texts, to) {
@@ -294,7 +325,7 @@ async function deeplTranslateBatch(texts, to) {
       console.warn('[简译] DeepL 批量块失败(' + ((e && e.message) || e) + '),该块 ' + chunk.length + ' 条留给逐条/其它引擎');
       continue; // 失败块不连坐:后续块继续走批量
     }
-    if (ci < chunks.length - 1) await sleep(200 + Math.random() * 200);
+    if (ci < chunks.length - 1) await sleep(120 + Math.random() * 130);
   }
   return out;
 }
@@ -322,7 +353,7 @@ async function mymemoryTranslate(text, to, hint) {
 
 async function translateSingle(text, to, hint) {
   let lastErr = null;
-  for (const eng of ENGINE_ORDER) {
+  for (const eng of effectiveEngineOrder()) {
     if (inCooldown(eng)) continue;
     try {
       let r;
@@ -369,50 +400,63 @@ async function translateMany(texts, to) {
   let engine = null;
   if (!uniq.length) return { engine: null, failed: 0, results: [] };
 
-  /* 阶段1a:DeepL oneshot 批量优先(≤25 条/批且总长 ≤1500,响应按索引一一对齐) */
-  if (!inCooldown('deepl')) {
-    try {
-      const rs = await deeplTranslateBatch(uniq, to);
-      let got = 0;
-      rs.forEach((r, i) => { if (r) { out[i] = r; got++; } });
-      if (got) { engine = 'deepl'; await sleep(300 + Math.random() * 300); }
-    } catch (e) {
-      console.warn('[简译] DeepL 批量不可用(' + ((e && e.message) || e) + '),余量转有道批量/逐条');
-    }
-  }
-
-  /* 阶段1b:DeepL 没拿下的余量 → 有道换行批量(每块 ≤25 行且 ≤600 字符,行数严格校验)。
-   * 某块失败只影响该块:其条目留给阶段 2 逐条,后续块继续走批量(continue,不 break)。 */
-  const rest = [];
-  out.forEach((r, i) => { if (!r) rest.push(i); });
-  if (rest.length && !inCooldown('youdao')) {
-    const chunks = [];
-    let cur = [], size = 0;
-    for (const i of rest) {
-      const t = uniq[i];
-      if (cur.length && (cur.length >= 25 || size + t.length > 600)) { chunks.push(cur); cur = []; size = 0; }
-      cur.push({ i: i, t: t }); size += t.length;
-    }
-    if (cur.length) chunks.push(cur);
-    for (const chunk of chunks) {
-      if (inCooldown('youdao')) break;
+  /* 批量阶段顺序尊重引擎偏好:
+   *   auto / deepl → DeepL oneshot 批量优先,有道换行批量兜底(默认链路);
+   *   youdao       → 先有道换行批量,DeepL 批量兜底;
+   *   mymemory     → 跳过两个批量阶段,直接进入阶段 2 逐条(逐条顺序里 MyMemory 排第一)。 */
+  const pref = normalizeEnginePref(enginePref);
+  const batchPlan = pref === 'mymemory' ? [] : (pref === 'youdao' ? ['youdao', 'deepl'] : ['deepl', 'youdao']);
+  for (const beng of batchPlan) {
+    if (beng === 'deepl') {
+      /* 阶段1a:DeepL oneshot 批量(≤100 条/批且总长 ≤1500,响应按索引一一对齐)。
+       * 只处理尚未拿到译文的条目(有道优先时这里就是余量)。 */
+      if (inCooldown('deepl')) continue;
+      const pending = [];
+      out.forEach((r, i) => { if (!r) pending.push(i); });
+      if (!pending.length) continue;
       try {
-        const parts = await youdaoTranslateBatch(chunk.map((c) => c.t), to);
+        const rs = await deeplTranslateBatch(pending.map((i) => uniq[i]), to);
         let got = 0;
-        chunk.forEach((c, j) => {
-          const t = parts[j];
-          if (typeof t === 'string' && t) { out[c.i] = { engine: 'youdao', detected: null, text: t }; got++; }
-        });
-        if (got) engine = engine || 'youdao';
-        await sleep(450 + Math.random() * 300);
+        rs.forEach((r, j) => { if (r) { out[pending[j]] = r; got++; } });
+        if (got) { engine = engine || 'deepl'; await sleep(120 + Math.random() * 130); }
       } catch (e) {
-        console.warn('[简译] 批量块失败(' + ((e && e.message) || e) + '),该块余量转逐条');
-        continue;
+        console.warn('[简译] DeepL 批量不可用(' + ((e && e.message) || e) + '),余量转有道批量/逐条');
+      }
+    } else {
+      /* 阶段1b:余量 → 有道换行批量(每块 ≤25 行且 ≤600 字符,行数严格校验)。
+       * 某块失败只影响该块:其条目留给阶段 2 逐条/另一个批量,后续块继续走批量(continue,不 break)。 */
+      if (inCooldown('youdao')) continue;
+      const rest = [];
+      out.forEach((r, i) => { if (!r) rest.push(i); });
+      if (!rest.length) continue;
+      const chunks = [];
+      let cur = [], size = 0;
+      for (const i of rest) {
+        const t = uniq[i];
+        if (cur.length && (cur.length >= 25 || size + t.length > 600)) { chunks.push(cur); cur = []; size = 0; }
+        cur.push({ i: i, t: t }); size += t.length;
+      }
+      if (cur.length) chunks.push(cur);
+      for (const chunk of chunks) {
+        if (inCooldown('youdao')) break;
+        try {
+          const parts = await youdaoTranslateBatch(chunk.map((c) => c.t), to);
+          let got = 0;
+          chunk.forEach((c, j) => {
+            const t = parts[j];
+            if (typeof t === 'string' && t) { out[c.i] = { engine: 'youdao', detected: null, text: t }; got++; }
+          });
+          if (got) engine = engine || 'youdao';
+          await sleep(450 + Math.random() * 300);
+        } catch (e) {
+          console.warn('[简译] 批量块失败(' + ((e && e.message) || e) + '),该块余量转逐条');
+          continue;
+        }
       }
     }
   }
 
-  /* 阶段2:剩余文本逐条级联(有道→DeepL→MyMemory) */
+  /* 阶段2:剩余文本逐条级联(顺序由 effectiveEngineOrder() 决定,偏好引擎排第一) */
   let hint = null; // 页面级语言提示:任一条检测出语言后,供兜底引擎使用
   out.forEach((r) => { if (r && r.detected && !hint) hint = r.detected; });
   const learn = (r) => { if (r && r.detected && !hint) hint = r.detected; };
@@ -480,6 +524,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: true, engine: r.engine, failed: r.failed, results: r.results });
       } else if (msg && msg.type === 'engineInfo') {
         sendResponse({ ok: true, engine: lastEngine, name: lastEngine ? ENGINE_NAMES[lastEngine] : null });
+      } else if (msg && msg.type === 'reinjectAll') {
+        // 弹窗打开时调用:把内容脚本重新注入所有标签页(旧页面里的旧脚本可能已因扩展重载而失效)
+        reinjectAllTabs(); // 异步逐个处理,不阻塞响应;内部已静默吞掉所有失败
+        sendResponse({ ok: true });
       } else if (msg && msg.type === 'savePageCache' && msg.url && msg.pairs) {
         const pairs = msg.pairs;
         const n = Object.keys(pairs).length;
@@ -575,6 +623,22 @@ async function ensureInjected(tabId) {
   return { ok: false, error: '注入后脚本无响应,请刷新页面后重试' };
 }
 
+/* 扩展安装/更新/重载后,旧标签页里的内容脚本 chrome.runtime 已失效(划词会报无法连接翻译服务)。
+ * 这里遍历所有标签页,逐个走 ensureInjected:能 ping 通就跳过,否则重新注入 content.js 让新实例接管。
+ * 单个标签页失败(chrome://、商店页、PDF 等)静默忽略,绝不影响其它标签页和扩展加载;
+ * tabs / query API 缺失时也安全跳过(自测 stub 或旧环境)。 */
+async function reinjectAllTabs() {
+  try {
+    if (!chrome.tabs || typeof chrome.tabs.query !== 'function') return;
+    const tabs = await chrome.tabs.query({});
+    if (!Array.isArray(tabs)) return;
+    for (const tab of tabs) {
+      if (!tab || typeof tab.id !== 'number') continue;
+      try { await ensureInjected(tab.id); } catch (e) { /* 单个标签页失败静默忽略 */ }
+    }
+  } catch (e) { /* 查询/遍历失败静默忽略,不阻塞扩展加载 */ }
+}
+
 function badgeFail(tabId) {
   try {
     chrome.action.setBadgeBackgroundColor({ tabId, color: '#d4380d' });
@@ -604,6 +668,11 @@ chrome.runtime.onInstalled.addListener(() => {
   chrome.contextMenus.create({ id: 'jy-selection', title: '翻译选中文字', contexts: ['selection'] }, done);
   chrome.contextMenus.create({ id: 'jy-page', title: '翻译整个页面', contexts: ['page'] }, done);
   chrome.contextMenus.create({ id: 'jy-restore', title: '恢复页面原文', contexts: ['page'] }, done);
+  reinjectAllTabs(); // 安装/更新/重载后,把已打开标签页里的旧内容脚本换成新实例
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  reinjectAllTabs(); // 浏览器启动时同样补注入一次(失败静默忽略)
 });
 
 chrome.contextMenus.onClicked.addListener((info, tab) => {

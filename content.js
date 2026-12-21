@@ -45,15 +45,38 @@
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   /* ---------------- 后台通信 ---------------- */
+  let lastBgError = null; // 最近一次后台通信失败的原因(扩展更新/重载后旧页面会报 context invalidated)
   function sendBg(msg) {
     return new Promise((resolve) => {
       try {
         chrome.runtime.sendMessage(msg, (res) => {
-          if (chrome.runtime.lastError) resolve(null);
-          else resolve(res);
+          const err = chrome.runtime.lastError;
+          if (err) {
+            lastBgError = String(err.message || err);
+            resolve(null);
+          } else resolve(res);
         });
-      } catch (e) { resolve(null); }
+      } catch (e) {
+        lastBgError = String((e && e.message) || e); // 同步抛出(如 Extension context invalidated)
+        resolve(null);
+      }
     });
+  }
+
+  /* 扩展被更新/重载后,旧页面里旧内容脚本的 chrome.runtime 已失效:页面不会自己刷新,
+   * 划词请求发不出去 → 给出明确的刷新提示,而不是笼统的「无法连接翻译服务」。 */
+  const CONTEXT_GONE_TEXT = '扩展已更新或重载，请刷新此页面后再试（或点一下工具栏的简译图标）';
+  function runtimeAlive() {
+    try { return !!(chrome && chrome.runtime && chrome.runtime.id); } catch (e) { return false; }
+  }
+  function isContextGone() {
+    return !runtimeAlive() || /context invalidated/i.test(String(lastBgError || ''));
+  }
+  function bgFailText(res) {
+    if (res && res.error) return '翻译失败:' + res.error;
+    if (isContextGone()) return CONTEXT_GONE_TEXT;
+    if (lastBgError) return '翻译失败:' + lastBgError;
+    return '翻译失败:无法连接翻译服务';
   }
 
   /* ---------------- UI 根节点 ---------------- */
@@ -109,6 +132,8 @@
 
   /* ---------------- 划词气泡 ---------------- */
   let bubbleEl = null, triggerEl = null, scTimer = null;
+  let bubblePos = null; // 上次拖动后的气泡位置(仅本页面实例内记住,不持久化)
+  let bubbleDrag = null; // 拖动中的起点与气泡初始位置
 
   function hideBubble() { if (bubbleEl) { bubbleEl.remove(); bubbleEl = null; } }
   function hideTrigger() { if (triggerEl) { triggerEl.remove(); triggerEl = null; } }
@@ -132,7 +157,21 @@
       triggerEl.textContent = '译';
       triggerEl.title = '翻译选中内容(Alt+T)';
       triggerEl.addEventListener('mousedown', (e) => e.preventDefault());
-      triggerEl.addEventListener('click', (e) => { e.stopPropagation(); if (!stale()) translateSelection(); });
+      triggerEl.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (stale()) return;
+        if (!runtimeAlive()) {
+          // 扩展已重载:旧页面里的 chrome.runtime 已失效。仍显示「译」按钮,点击直接给出刷新提示
+          const tr = triggerEl ? triggerEl.getBoundingClientRect() : null;
+          hideTrigger();
+          showBubble(tr || { left: window.innerWidth / 2 - 170, bottom: 120 });
+          const body = bubbleEl.querySelector('.jy-bubble-body');
+          body.textContent = CONTEXT_GONE_TEXT;
+          body.classList.add('jy-err');
+          return;
+        }
+        translateSelection();
+      });
       layer.appendChild(triggerEl);
     }
     const x = clamp(rect.left + rect.width / 2 - 15, 8, window.innerWidth - 38);
@@ -171,14 +210,63 @@
       '<div class="jy-bubble-body">翻译中…</div>';
     layer.appendChild(bubbleEl);
     const w = Math.min(340, window.innerWidth - 16);
-    const x = clamp(rect.left, 8, window.innerWidth - w - 8);
-    const y = clamp(rect.bottom + 10, 8, window.innerHeight - 150);
+    let x = null, y = null;
+    if (bubblePos) {
+      // 上次拖动记住的位置:气泡整体仍在视口内就沿用,否则回到选区下方
+      const bw = bubbleEl.offsetWidth || w;
+      const bh = bubbleEl.offsetHeight || 0;
+      if (bubblePos.left >= 8 && bubblePos.top >= 8 &&
+          bubblePos.left + bw <= window.innerWidth - 8 &&
+          bubblePos.top + bh <= window.innerHeight - 8) {
+        x = bubblePos.left; y = bubblePos.top;
+      }
+    }
+    if (x == null) {
+      x = clamp(rect.left, 8, window.innerWidth - w - 8);
+      y = clamp(rect.bottom + 10, 8, window.innerHeight - 150);
+    }
     bubbleEl.style.left = x + 'px';
     bubbleEl.style.top = y + 'px';
+    bubbleEl.querySelector('.jy-bubble-head').addEventListener('mousedown', startBubbleDrag);
     bubbleEl.querySelector('.jy-close').addEventListener('click', hideBubble);
     bubbleEl.querySelector('.jy-copy').addEventListener('click', () => {
       if (!stale() && bubbleEl) copyText(bubbleEl.querySelector('.jy-bubble-body').textContent);
     });
+  }
+
+  /* ---- 气泡拖动:只拖标题栏(按钮除外),位置夹在视口内,拖动结束后记住最终位置 ---- */
+  function startBubbleDrag(e) {
+    if (e.button !== 0) return; // 只响应鼠标左键
+    if (e.target && e.target.closest && e.target.closest('button')) return; // 复制/关闭按钮不触发拖动
+    if (!bubbleEl || stale()) return;
+    e.preventDefault(); // 阻止拖动时选中文本
+    const r = bubbleEl.getBoundingClientRect();
+    bubbleDrag = { startX: e.clientX, startY: e.clientY, left: r.left, top: r.top };
+    bubbleEl.style.userSelect = 'none'; // 拖动期间气泡内不选字,结束后移除
+    document.addEventListener('mousemove', onBubbleDragMove, true);
+    document.addEventListener('mouseup', endBubbleDrag, true);
+  }
+  function onBubbleDragMove(e) {
+    if (!bubbleDrag || !bubbleEl) return;
+    e.preventDefault();
+    const bw = bubbleEl.offsetWidth, bh = bubbleEl.offsetHeight;
+    const left = bubbleDrag.left + (e.clientX - bubbleDrag.startX);
+    const top = bubbleDrag.top + (e.clientY - bubbleDrag.startY);
+    bubbleEl.style.left = clamp(left, 8, Math.max(8, window.innerWidth - bw - 8)) + 'px';
+    bubbleEl.style.top = clamp(top, 8, Math.max(8, window.innerHeight - bh - 8)) + 'px';
+  }
+  function endBubbleDrag() {
+    document.removeEventListener('mousemove', onBubbleDragMove, true);
+    document.removeEventListener('mouseup', endBubbleDrag, true);
+    if (!bubbleDrag) return;
+    bubbleDrag = null;
+    if (!bubbleEl) return;
+    bubbleEl.style.userSelect = '';
+    const r = bubbleEl.getBoundingClientRect();
+    bubblePos = {
+      left: clamp(r.left, 8, Math.max(8, window.innerWidth - r.width - 8)),
+      top: clamp(r.top, 8, Math.max(8, window.innerHeight - r.height - 8))
+    };
   }
 
   function translateSelection() {
@@ -199,7 +287,7 @@
     sendBg({ type: 'translateOne', text: s.text, to: settings.target }).then((res) => {
       if (stale() || !bubbleEl) return;
       if (!res || !res.ok) {
-        body.textContent = '翻译失败:' + ((res && res.error) || '无法连接翻译服务');
+        body.textContent = bgFailText(res);
         body.classList.add('jy-err');
         return;
       }
@@ -284,8 +372,8 @@
     let cur = [], size = 0;
     for (const n of nodes) {
       const len = n.nodeValue.trim().length; // 与后台一样按实际发送的(去首尾空白)文本计长
-      // 与后台 DeepL 批量上限对齐:每块 ≤25 条且 ≤1500 字符(UTF-16)
-      if (cur.length && (size + len > 1500 || cur.length >= 25)) {
+      // 与后台 DeepL 批量上限对齐:每块 ≤100 条且 ≤1500 字符(UTF-16)
+      if (cur.length && (size + len > 1500 || cur.length >= 100)) {
         chunks.push(cur); cur = []; size = 0;
       }
       cur.push(n); size += len;
@@ -328,7 +416,18 @@
     hideBar('offer'); // 已经开始翻译(手动或自动),外语页提示条应消失
     const target = settings.target;
     const nodes = collectTextNodes();
-    console.log('[简译] 整页翻译:收集到', nodes.length, '段待译文本');
+    /* 页面级去重:1545 段里常有大量相同文本(卡片标签/表头等)。
+     * textToNodes 按文本分组并保持首次出现顺序;uniqTexts 是去重后的唯一文本清单。
+     * 同一文本的多个节点只发一次请求,拿到译文后逐个节点 applyTranslation。 */
+    const textToNodes = new Map();
+    const uniqTexts = [];
+    for (const n of nodes) {
+      const text = n.nodeValue.trim();
+      let arr = textToNodes.get(text);
+      if (!arr) { arr = []; textToNodes.set(text, arr); uniqTexts.push(text); }
+      arr.push(n);
+    }
+    console.log('[简译] 整页翻译:收集到 ' + nodes.length + ' 段,去重后 ' + uniqTexts.length + ' 段');
     if (!nodes.length) {
       toastMsg(pageState.records.length ? '本页已翻译,没有新增内容' : '本页无需翻译(可能已是目标语言)');
       return;
@@ -337,40 +436,79 @@
     pageState.cancel = false;
     pageState.skipped = 0;
     const startLen = pageState.records.length;
-    const chunks = chunkNodes(nodes);
     let done = 0, failed = 0;
     const bar = showBar('<span class="jy-bar-text">准备翻译…</span><button class="jy-btn jy-cancel">取消</button>', 'progress');
     bar.querySelector('.jy-cancel').addEventListener('click', () => { pageState.cancel = true; });
-
-    for (const chunk of chunks) {
-      if (pageState.cancel || stale()) break;
-      const texts = chunk.map((n) => n.nodeValue.trim());
-      const res = await sendBg({ type: 'translateTexts', texts, to: target });
-      if (pageState.cancel || stale()) break;
-      if (!res || !res.ok) {
-        pageState.running = false;
-        const b2 = showBar('<span class="jy-bar-text"></span><button class="jy-btn jy-close-bar">关闭</button>', 'progress');
-        b2.querySelector('.jy-bar-text').textContent =
-          '翻译失败:' + ((res && res.error) || '无法连接翻译服务(请稍后重试)');
-        b2.querySelector('.jy-close-bar').addEventListener('click', () => hideBar('progress'));
-        return;
-      }
-      const engName = res.engine ? (ENG_NAMES[res.engine] || res.engine) : '自动';
-      chunk.forEach((node, i) => {
-        done += 1;
-        const r = res.results && res.results[i];
-        if (!r || !r.text) { failed += 1; return; }
-        if (sameLanguage(r.detected, target)) { pageState.skipped += 1; return; }
-        const key = node.nodeValue.trim();
-        let t = pageState.cache.get(key);
-        if (t == null) t = r.text; // 真正应用时由 applyTranslation 写入 cache;译文==原文不写
-        if (!applyTranslation(node, t)) pageState.skipped += 1; // 译文==原文:跳过计数
-      });
+    const updateProgress = (engName) => {
       bar.querySelector('.jy-bar-text').textContent =
         '翻译中 ' + done + '/' + nodes.length + ' · 引擎:' + engName + ' · ' +
         (settings.pageMode === 'bilingual' ? '双语对照' : '仅译文');
-      await sleep(100);
+    };
+
+    /* 缓存已命中的文本不发请求,直接应用到该文本的所有节点(计入已处理段数)。 */
+    for (const text of uniqTexts) {
+      if (!pageState.cache.has(text)) continue;
+      const t = pageState.cache.get(text);
+      for (const node of textToNodes.get(text)) {
+        done += 1;
+        if (!applyTranslation(node, t)) pageState.skipped += 1; // 译文==原文:跳过计数
+      }
     }
+    if (done > 0) updateProgress('缓存');
+
+    /* 剩余唯一文本才进入分块:用每条文本的首个节点做代表(节点值就是该文本),
+     * 仍按 chunkNodes 的「≤100 条且 ≤1500 字符」切块。 */
+    const pendingNodes = [];
+    for (const text of uniqTexts) {
+      if (!pageState.cache.has(text)) pendingNodes.push(textToNodes.get(text)[0]);
+    }
+    const chunks = chunkNodes(pendingNodes);
+
+    /* 有界并发:最多 3 个 worker,各自同步执行 nextIndex++ 领取一块,块不重不漏。
+     * 每块的结果按「唯一文本 → 该文本的全部节点」展开应用;done/failed/pageState.skipped
+     * 都在 await 之后的同步 chunk.forEach 里累加,中间不跨 await,不会被其它 worker 插队丢失。
+     * textToNodes 只在发送前同步构建、之后只读;pageState.cache 的写入都发生在同步的
+     * applyTranslation 内,同样不跨 await。
+     * 取消/stale 在每次领块前与 await 返回后都检查;后台返回致命失败(res.ok=false)时
+     * 置 fatal 并显示错误条,其余 worker 不再领新块(不覆盖错误条)。 */
+    const CHUNK_CONCURRENCY = 3;
+    let nextIndex = 0;
+    let fatal = false;
+    const worker = async () => {
+      while (nextIndex < chunks.length) {
+        if (fatal || pageState.cancel || stale()) return;
+        const chunk = chunks[nextIndex++];
+        const texts = chunk.map((n) => n.nodeValue.trim());
+        const res = await sendBg({ type: 'translateTexts', texts, to: target });
+        if (pageState.cancel || stale() || fatal) return;
+        if (!res || !res.ok) {
+          fatal = true;
+          pageState.running = false;
+          const b2 = showBar('<span class="jy-bar-text"></span><button class="jy-btn jy-close-bar">关闭</button>', 'progress');
+          b2.querySelector('.jy-bar-text').textContent =
+            '翻译失败:' + ((res && res.error) || '无法连接翻译服务(请稍后重试)');
+          b2.querySelector('.jy-close-bar').addEventListener('click', () => hideBar('progress'));
+          return;
+        }
+        const engName = res.engine ? (ENG_NAMES[res.engine] || res.engine) : '自动';
+        chunk.forEach((node, i) => {
+          const text = texts[i];
+          const targets = textToNodes.get(text) || [];
+          done += targets.length;
+          const r = res.results && res.results[i];
+          if (!r || !r.text) { failed += targets.length; return; } // 该文本的所有节点保持未译,可再次点击补翻
+          if (sameLanguage(r.detected, target)) { pageState.skipped += targets.length; return; }
+          let t = pageState.cache.get(text);
+          if (t == null) t = r.text; // 真正应用时由 applyTranslation 写入 cache;译文==原文不写
+          for (const n of targets) {
+            if (!applyTranslation(n, t)) pageState.skipped += 1; // 译文==原文:跳过计数
+          }
+        });
+        updateProgress(engName);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(CHUNK_CONCURRENCY, chunks.length) }, worker));
+    if (fatal) return;
 
     pageState.running = false;
     if (stale()) return;

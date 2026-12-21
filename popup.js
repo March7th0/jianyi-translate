@@ -1,5 +1,6 @@
 /* 简译 · 弹窗逻辑 */
-const DEFAULTS = { target: 'zh-Hans', showBubble: true, pageMode: 'replace', autoRestore: true };
+const DEFAULTS = { target: 'zh-Hans', showBubble: true, pageMode: 'replace', autoRestore: true, enginePref: 'auto' };
+const ENGINE_PREFS = ['auto', 'youdao', 'deepl', 'mymemory'];
 const el = (id) => document.getElementById(id);
 let settings = Object.assign({}, DEFAULTS);
 
@@ -7,6 +8,7 @@ function loadSettings() {
   chrome.storage.sync.get(DEFAULTS, (s) => {
     settings = Object.assign({}, DEFAULTS, s || {});
     el('target').value = settings.target;
+    el('enginePref').value = ENGINE_PREFS.includes(settings.enginePref) ? settings.enginePref : 'auto';
     el('showBubble').checked = !!settings.showBubble;
     el('autoRestore').checked = !!settings.autoRestore;
     document.querySelectorAll('input[name="mode"]').forEach((r) => {
@@ -47,18 +49,14 @@ function quickTranslate() {
   });
 }
 
-/* -------- 向当前标签页发指令 -------- */
-function sendToActiveTab(msg) {
-  chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-    const tab = tabs && tabs[0];
-    if (!tab || typeof tab.id !== 'number') return;
-    chrome.tabs.sendMessage(tab.id, msg, () => void chrome.runtime.lastError);
-  });
-}
-
 /* -------- 事件绑定 -------- */
 document.addEventListener('DOMContentLoaded', loadSettings);
 loadSettings();
+/* 打开弹窗时请后台把所有标签页的内容脚本重新注入一遍:扩展重载后旧页面里的旧脚本
+ * chrome.runtime 已失效,划词会报「无法连接翻译服务」;重新注入后无需手动刷新。失败静默忽略。 */
+try {
+  chrome.runtime.sendMessage({ type: 'reinjectAll' }, () => void chrome.runtime.lastError);
+} catch (e) { /* 忽略 */ }
 
 el('input').addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); quickTranslate(); }
@@ -67,6 +65,10 @@ el('input').addEventListener('keydown', (e) => {
 el('target').addEventListener('change', () => {
   save({ target: el('target').value });
   if (el('input').value.trim()) quickTranslate();
+});
+
+el('enginePref').addEventListener('change', () => {
+  save({ enginePref: el('enginePref').value });
 });
 
 document.querySelectorAll('input[name="mode"]').forEach((r) => {
