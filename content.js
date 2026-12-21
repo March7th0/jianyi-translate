@@ -312,7 +312,12 @@
     const base = String(target).split('-')[0];
     if (base === 'zh') {
       const hasKana = /[\u3040-\u30ff]/.test(text);
-      const cjk = (text.match(/[\u4e00-\u9fff]/g) || []).length;
+      // 不分配数组地统计 CJK 统一表意文字个数:与 /[\u4e00-\u9fff]/g 逐 UTF-16 码元匹配完全等价
+      let cjk = 0;
+      for (let i = 0; i < text.length; i++) {
+        const c = text.charCodeAt(i);
+        if (c >= 0x4e00 && c <= 0x9fff) cjk++;
+      }
       return !hasKana && cjk > 0 && cjk / text.length > 0.2;
     }
     if (base === 'ja') return /[\u3040-\u30ff]/.test(text);
@@ -328,43 +333,59 @@
     return true;
   }
 
-  function collectTextNodes() {
+  /* 异步分片收集:过滤语义与原同步版一致(SKIP_TAGS / isContentEditable / 简译自身 UI /
+   * 空白 / isTranslatableText / done / 已是目标语言 / 可见性),差异只有两点:
+   * 1) 每扫描约 300 个文本节点 await 一次让出主线程(页面不再冻结,取消按钮可响应);
+   * 2) 可见性结果按父元素在本次调用内缓存(大量文本节点共享同一父元素,只调一次 checkVisibility)。
+   * 返回 null 表示被取消或本实例已 stale(调用方走取消分支);返回 [] 才表示确实无可译文本。 */
+  async function collectTextNodes() {
     const out = [];
     const root = document.body;
     if (!root) return out;
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
-      acceptNode(node) {
-        const p = node.parentElement;
-        if (!p) return NodeFilter.FILTER_REJECT;
-        if (SKIP_TAGS.has(p.tagName)) return NodeFilter.FILTER_REJECT;
-        if (p.isContentEditable) return NodeFilter.FILTER_REJECT;
-        try {
-          if (p.closest('#jy-layer-root')) return NodeFilter.FILTER_REJECT;
-          if (p.closest('.jy-bi')) return NodeFilter.FILTER_REJECT;
-        } catch (e) { }
-        const v = node.nodeValue;
-        if (!v || !v.trim()) return NodeFilter.FILTER_REJECT;
-        if (!isTranslatableText(v)) return NodeFilter.FILTER_REJECT;
-        if (pageState.done.has(node)) return NodeFilter.FILTER_REJECT;
-        if (looksLikeTargetLang(v.trim(), settings.target)) return NodeFilter.FILTER_REJECT;
-        try {
-          if (p.checkVisibility) {
-            let visible;
-            try {
-              // 当前标准参数名(contentVisibilityAuto / opacityProperty / visibilityProperty);
-              // display:none 由 checkVisibility 默认行为过滤。
-              visible = p.checkVisibility({ contentVisibilityAuto: true, opacityProperty: true, visibilityProperty: true });
-            } catch (e) {
-              visible = p.checkVisibility(); // 旧版 Chrome 不认新参数名时回退到无参调用
-            }
-            if (!visible) return NodeFilter.FILTER_REJECT;
-          }
-        } catch (e) { }
-        return NodeFilter.FILTER_ACCEPT;
-      }
-    });
+    const visibilityCache = new Map(); // 本次调用内有效,页面结构会变,不留成模块级
+    let scanned = 0;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     let n;
-    while ((n = walker.nextNode())) out.push(n);
+    while ((n = walker.nextNode())) {
+      scanned += 1;
+      const p = n.parentElement;
+      if (p && !SKIP_TAGS.has(p.tagName) && !p.isContentEditable) {
+        let inOwnUi = false;
+        try {
+          // 一次祖先链遍历同时排除进度条所在根节点与双语插入的 .jy-bi
+          if (p.closest('#jy-layer-root, .jy-bi')) inOwnUi = true;
+        } catch (e) { }
+        if (!inOwnUi) {
+          const v = n.nodeValue;
+          if (v && v.trim() && isTranslatableText(v) && !pageState.done.has(n) &&
+              !looksLikeTargetLang(v.trim(), settings.target)) {
+            let visible = true;
+            try {
+              if (p.checkVisibility) {
+                if (visibilityCache.has(p)) {
+                  visible = visibilityCache.get(p);
+                } else {
+                  try {
+                    // 当前标准参数名(contentVisibilityAuto / opacityProperty / visibilityProperty);
+                    // display:none 由 checkVisibility 默认行为过滤。
+                    visible = p.checkVisibility({ contentVisibilityAuto: true, opacityProperty: true, visibilityProperty: true });
+                  } catch (e) {
+                    visible = p.checkVisibility(); // 旧版 Chrome 不认新参数名时回退到无参调用
+                  }
+                  visibilityCache.set(p, visible);
+                }
+              }
+            } catch (e) { visible = true; } // 与原逻辑一致:checkVisibility 抛错时不过滤该节点
+            if (visible) out.push(n);
+          }
+        }
+      }
+      if (scanned % 300 === 0) {
+        await new Promise((r) => setTimeout(r, 0));
+        if (pageState.cancel || stale()) return null;
+      }
+    }
+    if (pageState.cancel || stale()) return null;
     return out;
   }
 
@@ -394,6 +415,8 @@
   }
 
   function applyTranslation(node, translated) {
+    // 收集/应用是分片的,期间节点可能因页面重渲染脱离文档:跳过,不插入、不记 records、不加入 done
+    if (!node.isConnected) return false;
     // 译文与原文相同(去首尾空白比较):不插入重复内容、不记 records、不加入 done
     if (String(translated).trim() === String(node.nodeValue).trim()) return false;
     const srcKey = node.nodeValue.trim();
@@ -437,28 +460,12 @@
     hideBar('offer'); // 已经开始翻译(手动或自动),外语页提示条应消失
     const scope = beginCancelScope(); // 本次翻译的取消信号与在途 reqId 集合
     const target = settings.target;
-    const nodes = collectTextNodes();
-    /* 页面级去重:1545 段里常有大量相同文本(卡片标签/表头等)。
-     * textToNodes 按文本分组并保持首次出现顺序;uniqTexts 是去重后的唯一文本清单。
-     * 同一文本的多个节点只发一次请求,拿到译文后逐个节点 applyTranslation。 */
-    const textToNodes = new Map();
-    const uniqTexts = [];
-    for (const n of nodes) {
-      const text = n.nodeValue.trim();
-      let arr = textToNodes.get(text);
-      if (!arr) { arr = []; textToNodes.set(text, arr); uniqTexts.push(text); }
-      arr.push(n);
-    }
-    console.log('[简译] 整页翻译:收集到 ' + nodes.length + ' 段,去重后 ' + uniqTexts.length + ' 段');
-    if (!nodes.length) {
-      toastMsg(pageState.records.length ? '本页已翻译,没有新增内容' : '本页无需翻译(可能已是目标语言)');
-      return;
-    }
+    /* 先显示进度条并进入 running 状态,再做昂贵的文本收集:点下去立刻有反馈;
+     * 收集期间用户可点「取消」,自动恢复/询问也会因 running 让路。
+     * pageState.cancel 必须在收集前复位,否则会误读上一次取消留下的标记。 */
     pageState.running = true;
     pageState.cancel = false;
     pageState.skipped = 0;
-    const startLen = pageState.records.length;
-    let done = 0, failed = 0;
     const bar = showBar('<span class="jy-bar-text">准备翻译…</span><button class="jy-btn jy-cancel">取消</button>', 'progress');
     bar.querySelector('.jy-cancel').addEventListener('click', () => {
       requestCancel();
@@ -467,30 +474,91 @@
       const txt = bar.querySelector('.jy-bar-text');
       if (txt) txt.textContent = '正在取消…';
     });
+
+    /* 分片收集:collectTextNodes 每约 300 个文本节点让出一次主线程,期间可能被取消或 stale。
+     * 返回 null 表示收集被取消/实例失效(区别于空数组「确实没有可译文本」)。 */
+    const tCollectStart = performance.now();
+    const nodes = await collectTextNodes();
+    const tCollect = Math.round(performance.now() - tCollectStart);
+    if (nodes === null) {
+      pageState.running = false;
+      hideBar('progress');
+      if (stale()) return;
+      toastMsg('已取消(已翻译部分保留)');
+      return;
+    }
+
+    /* 页面级去重:1545 段里常有大量相同文本(卡片标签/表头等)。
+     * textToNodes 按文本分组并保持首次出现顺序;uniqTexts 是去重后的唯一文本清单。
+     * 同一文本的多个节点只发一次请求,拿到译文后逐个节点 applyTranslation。 */
+    const tDedupStart = performance.now();
+    const textToNodes = new Map();
+    const uniqTexts = [];
+    for (const n of nodes) {
+      const text = n.nodeValue.trim();
+      let arr = textToNodes.get(text);
+      if (!arr) { arr = []; textToNodes.set(text, arr); uniqTexts.push(text); }
+      arr.push(n);
+    }
+    const tDedup = Math.round(performance.now() - tDedupStart);
+    console.log('[简译] 整页翻译:收集到 ' + nodes.length + ' 段,去重后 ' + uniqTexts.length + ' 段');
+    if (!nodes.length) {
+      pageState.running = false;
+      hideBar('progress'); // 进度条已提前显示,这里必须先收掉
+      if (stale()) return;
+      if (pageState.cancel) { toastMsg('已取消(已翻译部分保留)'); return; }
+      toastMsg(pageState.records.length ? '本页已翻译,没有新增内容' : '本页无需翻译(可能已是目标语言)');
+      return;
+    }
+    const startLen = pageState.records.length;
+    let done = 0, failed = 0;
     const updateProgress = (engName) => {
       bar.querySelector('.jy-bar-text').textContent =
         '翻译中 ' + done + '/' + nodes.length + ' · 引擎:' + engName + ' · ' +
         (settings.pageMode === 'bilingual' ? '双语对照' : '仅译文');
     };
+    const prepTxt = bar.querySelector('.jy-bar-text');
+    if (prepTxt) prepTxt.textContent = '已收集 ' + nodes.length + ' 段,去重后 ' + uniqTexts.length + ' 段…';
 
-    /* 缓存已命中的文本不发请求,直接应用到该文本的所有节点(计入已处理段数)。 */
+    /* 缓存已命中的文本不发请求,直接应用到该文本的所有节点(计入已处理段数)。
+     * 同样分片让出:每应用约 300 个节点 await 一次,让页面保持响应、取消能生效。 */
+    const tCacheStart = performance.now();
+    let cacheOps = 0;
     for (const text of uniqTexts) {
       if (!pageState.cache.has(text)) continue;
       const t = pageState.cache.get(text);
       for (const node of textToNodes.get(text)) {
         done += 1;
-        if (!applyTranslation(node, t)) pageState.skipped += 1; // 译文==原文:跳过计数
+        if (!applyTranslation(node, t)) pageState.skipped += 1; // 译文==原文或节点已脱离文档:跳过计数
+        cacheOps += 1;
+        if (cacheOps >= 300) {
+          cacheOps = 0;
+          await new Promise((r) => setTimeout(r, 0));
+          if (pageState.cancel || stale()) break;
+        }
       }
+      if (pageState.cancel || stale()) break;
+    }
+    const tCache = Math.round(performance.now() - tCacheStart);
+    if (pageState.cancel || stale()) {
+      pageState.running = false;
+      hideBar('progress');
+      if (stale()) return;
+      toastMsg('已取消(已翻译部分保留)');
+      return;
     }
     if (done > 0) updateProgress('缓存');
 
     /* 剩余唯一文本才进入分块:用每条文本的首个节点做代表(节点值就是该文本),
      * 仍按 chunkNodes 的「≤100 条且 ≤1500 字符」切块。 */
+    const tChunkStart = performance.now();
     const pendingNodes = [];
     for (const text of uniqTexts) {
       if (!pageState.cache.has(text)) pendingNodes.push(textToNodes.get(text)[0]);
     }
     const chunks = chunkNodes(pendingNodes);
+    const tChunk = Math.round(performance.now() - tChunkStart);
+    console.log('[简译] 准备阶段:收集 ' + tCollect + 'ms,去重 ' + tDedup + 'ms,缓存应用 ' + tCache + 'ms,分块 ' + tChunk + 'ms');
 
     /* 有界并发:最多 3 个 worker,各自同步执行 nextIndex++ 领取一块,块不重不漏。
      * 每块的结果按「唯一文本 → 该文本的全部节点」展开应用;done/failed/pageState.skipped
@@ -652,12 +720,20 @@
   }
 
   async function applyFromCache(pairs) {
-    const nodes = collectTextNodes();
+    const nodes = await collectTextNodes();
+    if (nodes === null) return 0; // 收集中被取消或实例已 stale
     let applied = 0;
+    let work = 0;
     for (const node of nodes) {
+      if (pageState.cancel || pageState.running || stale()) break; // 让出期间用户开始了手动翻译/恢复原文:停手
       const src = node.nodeValue.trim();
       const t = pairs[src];
       if (t && t !== src && applyTranslation(node, t)) applied++;
+      work += 1;
+      if (work >= 300) {
+        work = 0;
+        await new Promise((r) => setTimeout(r, 0));
+      }
     }
     return applied;
   }
